@@ -146,11 +146,11 @@ Cada aviso envia o que você sabe naquele momento: o entregador ao ser atribuíd
 | `courier.phone` | string | 40 | Telefone do entregador. |
 | `courier.vehicleType` | string | — | Um da tabela abaixo. |
 | `courier.vehiclePlate` | string | 20 | Placa. |
-| `courier.photoUrl` | string | 2000 | Foto do entregador, URL `https` estável. |
+| `courier.photoUrl` | string | 2000 | Foto do entregador, URL `http(s)` estável. |
 | `pickupCode.code` | string | 20 | Código de coleta. **Só se o seu canal não o envia ao criar o pedido** (veja abaixo). Obrigatório se você envia `pickupCode`. |
 | `pickupCode.validation` | string | — | `visual` (a loja o compara com o que o entregador mostra, padrão) ou `typed` (precisa ser digitado). |
-| `trackingUrl` | string | 2000 | Rastreamento público, `https`. |
-| `proofUrl` | string | 2000 | Foto ou comprovante da entrega, `https`. |
+| `trackingUrl` | string | 2000 | Rastreamento público, URL `http(s)`. |
+| `proofUrl` | string | 2000 | Foto ou comprovante da entrega, URL `http(s)`. |
 | `reason` | string | 500 | Por que a entrega foi cancelada ou falhou. |
 
 **Tipos de veículo (`courier.vehicleType`)**, sem diferenciar maiúsculas:
@@ -164,7 +164,11 @@ Cada aviso envia o que você sabe naquele momento: o entregador ao ser atribuíd
 | `other` | Outro |
 
 <Note>
-  **Validação estrita.** Um campo fora do tipo, do limite ou da lista, ou uma chave que não está na tabela, responde `400` com o campo que falha (veja [Resposta](#resposta)) e o aviso **não** é armazenado: corrija e envie de novo com o mesmo `providerEventId`. Duas exceções, para não perder avisos: uma URL com parâmetros de assinatura ou token (um link que expira ou dá acesso, ex. `X-Amz-*`, `Signature`, `token`) é **descartada** sem erro, e um `reason` com mais de 500 caracteres é **cortado**. As URLs precisam ser `http(s)`, sem usuário nem senha.
+  **Validação estrita.** Um campo fora do tipo, do limite ou da lista, ou uma chave que não está na tabela, responde `400` com o campo que falha em `details` (veja [Resposta](#resposta)) e o aviso **não** é armazenado: corrija e envie de novo com o mesmo `providerEventId`. Duas exceções, para não perder avisos: uma URL com parâmetros de assinatura ou token (um link que expira ou dá acesso, ex. `X-Amz-*`, `Signature`, `token`) é **descartada** sem erro, e um `reason` com mais de 500 caracteres é **cortado**. As URLs precisam ser `http(s)`, sem usuário nem senha.
+</Note>
+
+<Note>
+  **`null` e textos vazios.** Só `delivery` (o campo inteiro) aceita `null`. Dentro de `delivery`, um campo que você não sabe é **omitido**: `"courier": null` ou `"phone": ""` respondem `400`.
 </Note>
 
 <Note>
@@ -236,7 +240,10 @@ O body traz **dois ids distintos**: `eventId` é o id interno estável do Fire p
 {
   "success": false,
   "error": "VALIDATION_ERROR",
-  "message": "At least one of orderId or externalOrderId is required"
+  "message": "Datos de entrada inválidos",
+  "details": [
+    { "code": "custom", "path": ["orderId"], "message": "At least one of orderId or externalOrderId is required" }
+  ]
 }
 ```
 
@@ -288,11 +295,15 @@ O body traz **dois ids distintos**: `eventId` é o id interno estável do Fire p
 {
   "success": false,
   "error": "VALIDATION_ERROR",
+  "message": "Datos de entrada inválidos",
   "details": [
-    { "path": ["delivery", "courier", "vehicleType"], "message": "must be one of: motorcycle, bicycle, car, walking, other" }
+    { "code": "invalid_value", "path": ["delivery", "courier", "vehicleType"], "message": "must be one of: motorcycle, bicycle, car, walking, other" },
+    { "code": "unrecognized_keys", "keys": ["plate"], "path": ["delivery", "courier"], "message": "Unrecognized key: \"plate\"" }
   ]
 }
 ```
+
+O `message` de primeiro nível é sempre genérico; o que falhou está em `details`: um item por problema, com `path` (onde) e `message` (o quê). Para uma chave que não existe, `path` aponta para o objeto que a contém e o nome da chave vem em `keys`.
 
 ## Verificar o resultado
 
@@ -307,7 +318,7 @@ x-api-key: <sua key webhooks:aggregator>
   Ciclo de vida da fila: `queued` → `processing` → `processed` (concluído) · `failed` / `dead` (desistiu após retentativas) · `retry` (aguardando a próxima tentativa) · `ignored` (tratado, sem ação — ex. um duplicado).
 </ResponseField>
 <ResponseField name="attempts" type="number">Tentativas de processamento até agora.</ResponseField>
-<ResponseField name="result" type="object | null">Em caso de sucesso, o resultado do worker — ex. `{ "channelCode": "RAPPI", "status": "on_route", "deliveryStatus": "in_transit", "homologated": true }`. `homologated: false` significa que o seu canal ainda não tem esse status homologado; `deliveryStatus: null`, que o status não move a entrega.</ResponseField>
+<ResponseField name="result" type="object | null">Em caso de sucesso, o resultado do worker — ex. `{ "channelCode": "RAPPI", "status": "on_route", "deliveryStatus": "in_transit", "homologated": true }`. `homologated: false` significa que o seu canal ainda não tem esse status homologado; `deliveryStatus: null`, que o status não move a entrega. Se você enviou `delivery`, `deliveryFields` lista os campos armazenados (ex. `["deliveryId", "courier"]`): um que você enviou e não aparece foi descartado (URL assinada).</ResponseField>
 <ResponseField name="error" type="object | null">`{ "message": "…" }` quando a última tentativa falhou; `null` caso contrário.</ResponseField>
 
 Um `404` é retornado para ids desconhecidos — ou ids de outro tenant — sem vazar existência. Autentique com a mesma key `webhooks:aggregator` que usou para o evento.
@@ -389,7 +400,7 @@ Os textos exibidos, tanto os status do Fire quanto os seus textos crus, são res
 
 1. Mude a URL para `/api/v2/webhooks/aggregators/order-status`. A API key é a mesma.
 2. Mova os dados da entrega que você enviava em `metadata` para o campo `delivery`, com os nomes da tabela.
-3. O resto do corpo não muda. O mesmo `providerEventId` enviado à v1 e à v2 conta como o mesmo aviso (não é duplicado).
+3. O resto do corpo não muda. O mesmo `providerEventId` com o mesmo `status`, enviado à v1 e à v2, conta como o mesmo aviso: o segundo responde `duplicate: true` e não é processado (se trazia `delivery`, não é armazenado). Para enviar dados novos da entrega, use um `providerEventId` novo.
 
 ## Relacionado
 
