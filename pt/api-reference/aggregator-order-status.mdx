@@ -12,7 +12,7 @@ Este endpoint é **de entrada** — seu agregador de delivery (Rappi, Uber, Didi
 </Note>
 
 <Note>
-  **Seu status e o status de entrega do Fire.** Envie em `status` o status próprio do seu canal: qualquer texto não vazio é aceito e armazenado **literalmente**. Depois o Fire o traduz para um dos seus **11 status de entrega** (`deliveryStatus`) com a homologação que a conta configurou para o seu canal (Backoffice: **Configurações › Canais › Status de entrega**). Um status ainda não homologado é aceito do mesmo jeito e fica na jornada; só não move `deliveryStatus` até ser homologado. Veja [O espelho do pedido](#o-espelho-do-pedido).
+  **Seu status e o status de entrega do Fire.** Envie em `status` o status próprio do seu canal: qualquer texto não vazio é aceito e armazenado **literalmente**. Depois o Fire o traduz para um dos seus **11 status de entrega** (`deliveryStatus`) com a homologação do Fire para o seu canal, a mesma para todas as contas (mantida pela equipe do Fire). Um status ainda não homologado é aceito do mesmo jeito e fica na jornada; só não move `deliveryStatus` até ser homologado. Veja [O espelho do pedido](#o-espelho-do-pedido).
 </Note>
 
 <Note>
@@ -73,7 +73,7 @@ Este endpoint requer uma **API key vendor-scoped com o escopo `webhooks:aggregat
 </ParamField>
 
 <ParamField body="metadata" type="object">
-  Saco livre opcional de campos extras (nome do entregador, url de rastreamento, etc.). Armazenado como está, sem validação.
+  Saco livre opcional de campos extras, armazenado como está. Uma única chave tem formato fixo: **`delivery`**, os dados do despacho (entregador, código de coleta, rastreamento). Veja [O bloco de entrega](#o-bloco-de-entrega).
 </ParamField>
 
 ### Exemplos
@@ -111,6 +111,64 @@ Os reportes da mesma entrega compartilham um `channelCode` e resolvem para o mes
   "metadata": { "courier": "Ana P.", "trackingUrl": "https://rappi.example/t/abc" }
 }
 ```
+
+## O bloco de entrega
+
+Se você sabe quem leva o pedido, envie em `metadata.delivery`. Tudo é opcional: cada aviso envia o que você sabe naquele momento (o entregador ao ser atribuído, o código de coleta quando existir, o comprovante ao entregar). O Fire guarda o bloco do **último despacho** no pedido, em [`aggregator.delivery`](/pt/api-reference/list-orders#o-bloco-aggregator), de onde o Backoffice e o POS o leem para entregar o pedido ao entregador certo.
+
+```json
+"metadata": {
+  "delivery": {
+    "deliveryId": "2ade04c7-f22e-33df-a667-5acc9669e789",
+    "provider": "armi",
+    "courier": {
+      "name": "Ana P.",
+      "phone": "+55 11 91234-5678",
+      "vehicleType": "motorcycle",
+      "vehiclePlate": "ABC1D23",
+      "photoUrl": "https://cdn.example.com/couriers/ana.png"
+    },
+    "pickupCode": { "code": "9256", "validation": "visual" },
+    "trackingUrl": "https://track.example.com/2ade04c7",
+    "proofUrl": "https://cdn.example.com/proofs/2ade04c7.jpg",
+    "reason": "O cliente não estava no endereço"
+  },
+  "anyOtherKey": "continua livre e é armazenado como está"
+}
+```
+
+| Campo | Tipo | O que é |
+|---|---|---|
+| `deliveryId` | string | Id do despacho no seu sistema. Se mudar, é outro despacho (redespacho) e substitui o anterior. |
+| `provider` | string | Quem leva o pedido: o seu canal, um terceiro (ex. `armi`) ou a frota própria. Até 60 caracteres. |
+| `courier.name` | string | Nome do entregador. |
+| `courier.phone` | string | Telefone do entregador. |
+| `courier.vehicleType` | string | Tipo de veículo, um da tabela abaixo. |
+| `courier.vehiclePlate` | string | Placa. |
+| `courier.photoUrl` | string | Foto do entregador, URL `https` estável. |
+| `pickupCode.code` | string | Código com que a loja entrega o pedido ao entregador. |
+| `pickupCode.validation` | string | `visual`: a loja o compara com o que o entregador mostra. `typed`: precisa ser digitado. Padrão `visual`. |
+| `trackingUrl` | string | Rastreamento público, `https`. |
+| `proofUrl` | string | Foto ou comprovante da entrega, `https`. |
+| `reason` | string | Por que a entrega foi cancelada ou falhou. Até 500 caracteres. |
+
+**Tipos de veículo (`courier.vehicleType`)**
+
+| Valor | Veículo |
+|---|---|
+| `motorcycle` | Moto |
+| `bicycle` | Bicicleta |
+| `car` | Carro |
+| `walking` | A pé |
+| `other` | Outro |
+
+Também são aceitos `moto`, `motorbike`, `bike`, `foot` e `on_foot`, em maiúsculas ou minúsculas (`MOTORCYCLE`). Um valor fora da lista é armazenado como `other`.
+
+<Note>
+  **Cada campo é validado separadamente.** Um campo malformado é descartado e o resto do bloco e o aviso são aceitos do mesmo jeito: o bloco nunca faz a solicitação falhar. As URLs precisam ser `http(s)`, sem usuário nem senha e sem parâmetros de assinatura ou token (`X-Amz-*`, `Signature`, `token`…): um link que expira ou dá acesso não é armazenado. A posição do entregador não é armazenada no pedido.
+</Note>
+
+**Como se combina com o anterior:** com o mesmo `deliveryId`, um aviso mais novo sobrescreve os campos que traz e o entregador é substituído inteiro; um atrasado só completa o que falta. Um `deliveryId` diferente e mais novo substitui o bloco inteiro. Um aviso sem `delivery` não o altera.
 
 ## Resposta
 
@@ -306,7 +364,7 @@ No exemplo, `settlement_done` é o último status cru, mas não move a entrega, 
 | `failed` | **Final.** A entrega não pôde ser concluída (por exemplo, voltou para a loja). |
 
 <Note>
-  **A homologação é por conta e canal.** O mesmo código cru pode significar coisas diferentes em dois canais, e duas contas podem homologar o mesmo canal de forma diferente. Combine a lista de códigos com a conta antes de entrar em produção. Um código sem homologação fica sinalizado no Backoffice para ser homologado; os avisos que já chegaram com ele ficam armazenados como chegaram.
+  **A homologação é por canal, a mesma para todas as contas.** O mesmo código cru pode significar coisas diferentes em dois canais, mas um código do seu canal significa o mesmo em todas as contas. A equipe do Fire a mantém: combine com ela a lista de códigos antes de entrar em produção. Um código sem homologação fica sinalizado para ser homologado; os avisos que já chegaram com ele ficam armazenados como chegaram.
 </Note>
 
 Os textos exibidos, tanto os status do Fire quanto os seus textos crus, são resolvidos na exibição nas telas do Fire; os valores armazenados nunca mudam.
