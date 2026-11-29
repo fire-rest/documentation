@@ -1,7 +1,7 @@
 ---
 title: "Status do pedido do agregador"
 api: "POST https://app.fire.rest/api/v1/webhooks/aggregators/order-status"
-description: "Endpoint de entrada para o qual seu agregador de delivery (Rappi / Uber / Didi / iFood …) faz POST conforme move um pedido pelo seu ciclo de vida de entrega. O Fire espelha o status no pedido e registra o evento. O status é passthrough — os rótulos do próprio agregador, armazenados literalmente."
+description: "Endpoint de entrada para o qual seu agregador de delivery (Rappi / Uber / Didi / iFood …) faz POST conforme move um pedido pelo seu ciclo de vida de entrega. O Fire armazena seu status cru como chega e o traduz para o status de entrega próprio do Fire com a homologação configurada para o seu canal."
 authMethod: "bearer"
 ---
 
@@ -12,7 +12,7 @@ Este endpoint é **de entrada** — seu agregador de delivery (Rappi, Uber, Didi
 </Note>
 
 <Note>
-  **O status é passthrough.** Os agregadores não compartilham um vocabulário de status, então o Fire **não** impõe um enum: `status` é armazenado **literalmente** como o tipo de evento (`courier_assigned`, `on_route`, `entregue`, o que quer que seu canal use). O status **atual** do pedido é o que tem o **`occurredAt` mais recente** — não uma ordem fixa de ciclo de vida. **Não há guard anti-regressão**: um timestamp mais recente vence, ponto. Rótulos amigáveis e traduzidos são uma questão de exibição resolvida a partir do catálogo do canal, nunca imposta aqui.
+  **Seu status e o status de entrega do Fire.** Envie em `status` o status próprio do seu canal: qualquer texto não vazio é aceito e armazenado **literalmente**. Depois o Fire o traduz para um dos seus **11 status de entrega** (`deliveryStatus`) com a homologação que a conta configurou para o seu canal (Backoffice: **Configurações › Canais › Status de entrega**). Um status ainda não homologado é aceito do mesmo jeito e fica na jornada; só não move `deliveryStatus` até ser homologado. Veja [O espelho do pedido](#o-espelho-do-pedido).
 </Note>
 
 <Note>
@@ -53,7 +53,7 @@ Este endpoint requer uma **API key vendor-scoped com o escopo `webhooks:aggregat
 </ParamField>
 
 <ParamField body="status" type="string" required>
-  O status de entrega cru, **passthrough** — armazenado literalmente como o tipo de evento. Qualquer string não vazia é aceita (`accepted`, `courier_assigned`, `picked_up`, `on_route`, `delivered`, `cancelled`, ou os rótulos do seu próprio canal). Nenhum enum é imposto.
+  O status de entrega cru do seu canal, armazenado literalmente como o tipo de evento. Qualquer texto não vazio é aceito (`courier_assigned`, `on_route`, `ASSIGN_DRIVER`, `entregue`…). O Fire o traduz para o seu próprio `deliveryStatus` com a homologação configurada para o seu canal, então envie os mesmos códigos combinados para essa homologação.
 </ParamField>
 
 <ParamField body="providerEventId" type="string" required>
@@ -61,7 +61,7 @@ Este endpoint requer uma **API key vendor-scoped com o escopo `webhooks:aggregat
 </ParamField>
 
 <ParamField body="occurredAt" type="string" required>
-  Timestamp ISO 8601 UTC de quando o status mudou do lado do agregador — não quando foi enviado. **É isto que ordena a jornada**: o status com o `occurredAt` mais recente é o status atual do pedido.
+  Timestamp ISO 8601 UTC de quando o status mudou do lado do agregador — não quando foi enviado. **É isto que ordena a jornada**: o status com o `occurredAt` mais recente é o `status` atual do pedido, e também decide `deliveryStatus` (veja [O espelho do pedido](#o-espelho-do-pedido)).
 </ParamField>
 
 <ParamField body="orderId" type="string">
@@ -233,7 +233,7 @@ x-api-key: <sua key webhooks:aggregator>
   Ciclo de vida da fila: `queued` → `processing` → `processed` (concluído) · `failed` / `dead` (desistiu após retentativas) · `retry` (aguardando a próxima tentativa) · `ignored` (tratado, sem ação — ex. um duplicado).
 </ResponseField>
 <ResponseField name="attempts" type="number">Tentativas de processamento até agora.</ResponseField>
-<ResponseField name="result" type="object | null">Em caso de sucesso, o resultado do worker — ex. `{ "kind": "merged", "current": "delivered" }`.</ResponseField>
+<ResponseField name="result" type="object | null">Em caso de sucesso, o resultado do worker — ex. `{ "channelCode": "RAPPI", "status": "on_route", "deliveryStatus": "in_transit", "homologated": true }`. `homologated: false` significa que o seu canal ainda não tem esse status homologado; `deliveryStatus: null`, que o status não move a entrega.</ResponseField>
 <ResponseField name="error" type="object | null">`{ "message": "…" }` quando a última tentativa falhou; `null` caso contrário.</ResponseField>
 
 Um `404` é retornado para ids desconhecidos — ou ids de outro tenant — sem vazar existência. Autentique com a mesma key `webhooks:aggregator` que usou para o evento.
@@ -258,22 +258,58 @@ O Fire deduplica pelo pedido mais **`(channelCode, providerEventId)` e o `status
 
 ## O espelho do pedido
 
-Uma vez processado, o status mais recente é espelhado no bloco `aggregator` do pedido, com a jornada completa mantida em `history` (ordenada por `occurredAt`). O `status` **atual** é a entrada com o `occurredAt` mais recente:
+Uma vez processado, o status é espelhado no bloco `aggregator` do pedido, com a jornada completa em `history` (ordenada por `occurredAt`). O bloco traz dois status:
+
+- **`status`**: seu status cru, exatamente como você o enviou. É o passo com o `occurredAt` mais recente, como antes.
+- **`deliveryStatus`**: o status de entrega do Fire, traduzido dos seus status. `deliveryStatusAt` é o `occurredAt` do passo que o definiu. Cada passo de `history[]` traz seu próprio `deliveryStatus` quando tem um.
 
 ```json orders.aggregator
 {
   "channelCode": "RAPPI",
-  "status": "delivered",
-  "occurredAt": "2026-06-14T19:07:00.000Z",
+  "status": "settlement_done",
+  "occurredAt": "2026-06-14T19:30:00.000Z",
+  "deliveryStatus": "delivered",
+  "deliveryStatusAt": "2026-06-14T19:07:00.000Z",
   "history": [
-    { "status": "courier_assigned", "occurredAt": "2026-06-14T18:46:00.000Z" },
-    { "status": "on_route",         "occurredAt": "2026-06-14T18:52:00.000Z" },
-    { "status": "delivered",        "occurredAt": "2026-06-14T19:07:00.000Z" }
+    { "status": "courier_assigned", "occurredAt": "2026-06-14T18:46:00.000Z", "deliveryStatus": "courier_assigned" },
+    { "status": "on_route",         "occurredAt": "2026-06-14T18:52:00.000Z", "deliveryStatus": "in_transit" },
+    { "status": "delivered",        "occurredAt": "2026-06-14T19:07:00.000Z", "deliveryStatus": "delivered" },
+    { "status": "settlement_done",  "occurredAt": "2026-06-14T19:30:00.000Z" }
   ]
 }
 ```
 
-O status cru é armazenado como está; qualquer rótulo amigável e traduzido é resolvido no momento da exibição a partir do catálogo de status do canal — o valor armazenado nunca muda.
+No exemplo, `settlement_done` é o último status cru, mas não move a entrega, então o pedido continua `delivered`.
+
+### Como `deliveryStatus` é decidido
+
+- Só contam os passos com status de entrega. Um status que não move a entrega, ou que ainda não foi homologado, fica em `history` sem `deliveryStatus`.
+- Os status finais (`delivered`, `cancelled`, `failed`) fecham a entrega: vence o **primeiro** passo final por `occurredAt` e um passo posterior não a reabre. Um `delivered` seguido de um `cancelled` continua `delivered`.
+- Se não houver passo final, vence o passo com o `occurredAt` mais recente; em caso de empate, o mais avançado na entrega.
+- É recalculado com a jornada inteira a cada aviso, então avisos que chegam fora de ordem ficam no lugar certo.
+- Se nenhum passo estiver homologado, `deliveryStatus` e `deliveryStatusAt` não vêm. Pedidos avisados antes de existir a homologação aparecem exatamente como antes.
+
+### Status de entrega do Fire
+
+| `deliveryStatus` | Significado |
+|---|---|
+| `pending` | A entrega está confirmada; ainda sem entregador. |
+| `searching_courier` | Procurando entregador, também depois que um entregador a liberou. |
+| `courier_assigned` | Um entregador aceitou a entrega e está indo para a loja. |
+| `courier_at_store` | O entregador está na loja. |
+| `ready_for_pickup` | O pedido está pronto para o entregador retirar. |
+| `in_transit` | O entregador está com o pedido e a caminho. |
+| `at_destination` | O entregador chegou ao cliente. |
+| `returning` | O entregador está levando o pedido de volta à loja. |
+| `delivered` | **Final.** Entregue ao cliente. |
+| `cancelled` | **Final.** A entrega foi cancelada. |
+| `failed` | **Final.** A entrega não pôde ser concluída (por exemplo, voltou para a loja). |
+
+<Note>
+  **A homologação é por conta e canal.** O mesmo código cru pode significar coisas diferentes em dois canais, e duas contas podem homologar o mesmo canal de forma diferente. Combine a lista de códigos com a conta antes de entrar em produção. Um código sem homologação fica sinalizado no Backoffice para ser homologado; os avisos que já chegaram com ele ficam armazenados como chegaram.
+</Note>
+
+Os textos exibidos, tanto os status do Fire quanto os seus textos crus, são resolvidos na exibição nas telas do Fire; os valores armazenados nunca mudam.
 
 ## Relacionado
 
