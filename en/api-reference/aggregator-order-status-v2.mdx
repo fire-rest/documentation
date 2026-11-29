@@ -1,0 +1,409 @@
+---
+title: "Aggregator order status (v2)"
+api: "POST https://app.fire.rest/api/v2/webhooks/aggregators/order-status"
+description: "Version 2 of the aggregator order status webhook: the same as v1 plus the delivery details (courier, tracking, proof of delivery, reason) in a dedicated, strictly validated `delivery` field."
+authMethod: "bearer"
+---
+
+<Info>
+  **What changes from [v1](/en/api-reference/aggregator-order-status).** The URL (`/api/v2/…`) and one new top-level field, [`delivery`](#the-delivery-field), with the delivery details. Everything else is the same: you send your raw status in `status` and Fire translates it into its delivery status; same API key, same order resolution, same `202` response. `delivery` is strictly validated: an invalid field returns `400` saying which one. Both versions are live.
+</Info>
+
+This endpoint is **inbound** — your delivery aggregator (Rappi, Uber, Didi, iFood, PedidosYa, Glovo…) POSTs to it whenever it advances the order on its side: a courier was assigned, the order was picked up, it is on route, it was delivered, and so on. Fire authenticates the request, resolves the order, mirrors the latest status onto `orders.aggregator`, and records the event in its aggregator event log for observability.
+
+<Note>
+  **This endpoint is asynchronous.** Fire authenticates, resolves the order (tenant + channel guards), deduplicates, and **enqueues** the event — then returns **`202 Accepted`** with a `webhookEventId` (typically under 100&nbsp;ms). The order mirror is updated a moment later by a background worker (usually within ~2&nbsp;seconds). To check the outcome, poll [`GET /v1/webhooks/events/{webhookEventId}`](#checking-the-outcome). Client-fixable problems (bad payload, order not found, wrong tenant or channel, conflicting ids) are rejected **synchronously** with `4xx` **before** the `202`.
+</Note>
+
+<Note>
+  **Your status, and Fire's delivery status.** Send your channel's own status in `status`: any non-empty string is accepted and stored **verbatim**. Fire then translates it into one of its **11 delivery statuses** (`deliveryStatus`) with Fire's mapping for your channel, the same for every account (maintained by the Fire team). A status with no mapping yet is still accepted and kept in the journey; it just does not move `deliveryStatus` until it is mapped. See [The order mirror](#the-order-mirror).
+</Note>
+
+<Note>
+  **No Fire-emitted `eventId` to echo.** Unlike the [fiscal callback](/en/api-reference/fiscal-callback) and [KDS statuses](/en/api-reference/kds-order-status) — which echo an `event.id` Fire emitted — an aggregator status is a **spontaneous external event**. Fire is **not** the source of truth here, so there is no source-of-truth check on an `eventId`. Instead you tell Fire **which order** the status belongs to, via [order resolution](#order-resolution) below. Idempotency is keyed on your `providerEventId` (see [Idempotency](#idempotency--the-journey)).
+</Note>
+
+## Order resolution
+
+You must tell Fire which order this status belongs to. There are **two paths**, and you may send **either or both** — at least one is required:
+
+| Field | Resolves by | When to use |
+|---|---|---|
+| `orderId` | Our `orders.id` (UUID) | You stored Fire's order id (e.g. echoed from an outbound event or the injection response) |
+| `externalOrderId` | The external (XMART/aggregator) order id, matched against the order's `metadata.order_id` | You only know your own order reference |
+
+Both are **vendor-scoped**: the resolved order must belong to the account + vendor bound to your API key, and its channel must match `channelCode`.
+
+<Warning>
+  **If you send both ids, they must point to the same order.** Fire resolves each independently; if `orderId` and `externalOrderId` resolve to **different** orders, the request is rejected with **`409 Conflict`** — Fire will not guess which one you meant. Send one, or send both pointing at the same order.
+</Warning>
+
+## Authentication
+
+This endpoint requires a **vendor-scoped API key with the `webhooks:aggregator` scope** (account + vendor binding). Fire enforces that the resolved order belongs to that vendor. Keys without the scope, or without a vendor binding, are rejected with `403 Forbidden`.
+
+<ParamField header="x-api-key" type="string" required>
+  Your Fire vendor-scoped API key with scope `webhooks:aggregator`. Generate one from **Developers → API Management** for the account/vendor whose orders this key may report on.
+</ParamField>
+
+<ParamField header="Authorization" type="string">
+  Optional `Bearer <token>` — accepted as a legacy alternative to `x-api-key`. Send one or the other.
+</ParamField>
+
+## Request body
+
+<ParamField body="channelCode" type="string" required>
+  The aggregator/channel code — it **must equal the order's `metadata.channel.code`** (`channels.code`, e.g. `RAPPI`, `UBER`, or the numeric channel id like `99`). If it doesn't match the resolved order's channel, Fire responds `403`.
+</ParamField>
+
+<ParamField body="status" type="string" required>
+  Your channel's raw delivery status, stored verbatim as the event type. Any non-empty string is accepted (`courier_assigned`, `on_route`, `ASSIGN_DRIVER`, `entregue`…). Fire translates it into its own `deliveryStatus` with the mapping configured for your channel, so send the same codes that were agreed for that mapping.
+</ParamField>
+
+<ParamField body="providerEventId" type="string" required>
+  Your aggregator's own id for this delivery — the **idempotency key** (together with `channelCode`). Fire maps `(channelCode, providerEventId)` to a stable internal event id, so resending the same pair with the same `status` is a safe replay. Use your native event id if available; otherwise a UUID.
+</ParamField>
+
+<ParamField body="occurredAt" type="string" required>
+  ISO 8601 UTC timestamp of when the status changed on the aggregator side — not when it was sent. **This is what orders the journey**: the status with the latest `occurredAt` is the order's current `status`, and it also decides `deliveryStatus` (see [The order mirror](#the-order-mirror)).
+</ParamField>
+
+<ParamField body="orderId" type="string">
+  UUID of the order in Fire. **Required if `externalOrderId` is absent.** See [Order resolution](#order-resolution).
+</ParamField>
+
+<ParamField body="externalOrderId" type="string">
+  The external (XMART/aggregator) order id, matched against the order's `metadata.order_id`. **Required if `orderId` is absent.** See [Order resolution](#order-resolution).
+</ParamField>
+
+<ParamField body="metadata" type="object">
+  Optional free-form bag of extra fields. Stored as-is and **not read**: delivery data goes in [`delivery`](#the-delivery-field).
+</ParamField>
+
+<ParamField body="delivery" type="object | null">
+  Optional. The delivery details you know in this report: courier, dispatch, tracking, proof, reason. See [The `delivery` field](#the-delivery-field). `null` or absent means "I don't know in this report": it does not erase what Fire already has.
+</ParamField>
+
+### Examples
+
+```json Courier assigned
+{
+  "channelCode": "RAPPI",
+  "status": "courier_assigned",
+  "providerEventId": "evt-7af3-0001",
+  "occurredAt": "2026-06-14T18:46:00.000Z",
+  "externalOrderId": "RP-2026-558831",
+  "delivery": {
+    "deliveryId": "dlv-558831-1",
+    "provider": "RAPPI",
+    "courier": { "name": "Ana P.", "phone": "+57 300 000 0000", "vehicleType": "motorcycle", "vehiclePlate": "ABC12D" },
+    "trackingUrl": "https://rappi.example/t/abc"
+  }
+}
+```
+
+```json Delivered with proof
+{
+  "channelCode": "RAPPI",
+  "status": "delivered",
+  "providerEventId": "evt-7af3-0003",
+  "occurredAt": "2026-06-14T19:07:00.000Z",
+  "externalOrderId": "RP-2026-558831",
+  "delivery": { "deliveryId": "dlv-558831-1", "proofUrl": "https://rappi.example/pod/abc.jpg" }
+}
+```
+
+```json Failed delivery with reason
+{
+  "channelCode": "RAPPI",
+  "status": "delivery_failed",
+  "providerEventId": "evt-7af3-0004",
+  "occurredAt": "2026-06-14T19:20:00.000Z",
+  "externalOrderId": "RP-2026-558831",
+  "delivery": { "deliveryId": "dlv-558831-1", "reason": "Customer not at the address" }
+}
+```
+
+```json No delivery data (as in v1)
+{
+  "channelCode": "RAPPI",
+  "status": "on_route",
+  "providerEventId": "evt-7af3-0002",
+  "occurredAt": "2026-06-14T18:52:00.000Z",
+  "externalOrderId": "RP-2026-558831"
+}
+```
+
+## The `delivery` field
+
+Each report sends what you know at that moment: the courier when assigned, the proof on delivery, the reason if it was cancelled. Fire keeps the **latest dispatch** on the order, in [`aggregator.delivery`](/en/api-reference/list-orders#the-aggregator-block).
+
+| Field | Type | Limit | What it is |
+|---|---|---|---|
+| `deliveryId` | string | 200 | Dispatch id in your system. If it changes, it is a new dispatch and replaces the previous one. |
+| `provider` | string | 60 | Who carries the order: your channel, a third party (e.g. `armi`) or the store's own fleet. |
+| `courier.name` | string | 120 | Courier name. |
+| `courier.phone` | string | 40 | Courier phone. |
+| `courier.vehicleType` | string | — | One of the table below. |
+| `courier.vehiclePlate` | string | 20 | License plate. |
+| `courier.photoUrl` | string | 2000 | Courier photo, stable `https` URL. |
+| `pickupCode.code` | string | 20 | Pickup code. **Only if your channel does not send it when the order is created** (see below). Required when you send `pickupCode`. |
+| `pickupCode.validation` | string | — | `visual` (the store compares it with the one the courier shows, default) or `typed` (it must be typed in). |
+| `trackingUrl` | string | 2000 | Public tracking, `https`. |
+| `proofUrl` | string | 2000 | Photo or proof of delivery, `https`. |
+| `reason` | string | 500 | Why the delivery was cancelled or failed. |
+
+**Vehicle types (`courier.vehicleType`)**, case-insensitive:
+
+| Value | Vehicle |
+|---|---|
+| `motorcycle` | Motorcycle |
+| `bicycle` | Bicycle |
+| `car` | Car |
+| `walking` | On foot |
+| `other` | Other |
+
+<Note>
+  **Strict validation.** A field outside its type, limit or list, or a key that is not in the table, returns `400` with the failing field (see [Response](#response)) and the report is **not** stored: fix it and send it again with the same `providerEventId`. Two exceptions, so reports are not lost: a URL with signing or token parameters (a link that expires or grants access, e.g. `X-Amz-*`, `Signature`, `token`) is **dropped** without error, and a `reason` longer than 500 characters is **truncated**. URLs must be `http(s)` with no user or password.
+</Note>
+
+<Note>
+  **The pickup code goes in when the order is created.** If your channel has a pickup code, send it in the [order injection](/en/api-reference/orders) (`deliveryConfirmationCode`): it then reaches the KDS, which prints it on the ticket, and the store from the first second. `delivery.pickupCode` is only for a channel that does not know it when the order is created; if both arrive, the one from the injection wins.
+</Note>
+
+**How it combines with what was there:** with the same `deliveryId`, a newer report overwrites the fields it carries and the courier is replaced as a whole; a late one only fills what is missing. A different, newer `deliveryId` replaces the whole block. A report without `delivery` leaves it untouched. The courier position is not stored.
+
+## Response
+
+On success the endpoint returns **`202 Accepted`** — the event was authenticated, resolved, deduplicated, and **enqueued**. A `202` does **not** mean the order mirror was updated yet; that happens asynchronously. Use the [status endpoint](#checking-the-outcome) to confirm.
+
+The body carries **two distinct ids**: `eventId` is Fire's stable internal id for this `(channelCode, providerEventId)` pair, `webhookEventId` is Fire's id for the queued record. Same shape as the [fiscal callback](/en/api-reference/fiscal-callback#response).
+
+<ResponseField name="received" type="boolean">
+  Always `true` when the request was accepted and enqueued.
+</ResponseField>
+
+<ResponseField name="duplicate" type="boolean">
+  `true` when this exact status report was already ingested (same order, same `(channelCode, providerEventId)`, same `status`) — the existing record is returned and nothing is re-enqueued. `false` for a fresh report (including a different `status` of the same delivery — that's a new step, not a duplicate).
+</ResponseField>
+
+<ResponseField name="eventId" type="string">
+  Fire's stable internal id derived from `(channelCode, providerEventId)`.
+</ResponseField>
+
+<ResponseField name="webhookEventId" type="string">
+  Fire's id for the queued record. Pass it to `GET /v1/webhooks/events/{webhookEventId}` to poll the outcome. On a duplicate it is the **same** id returned the first time.
+</ResponseField>
+
+<ResponseField name="status" type="string">
+  Current queue status — `queued` → `processing` → `processed` (and `retry` / `failed` / `dead` / `ignored`).
+</ResponseField>
+
+<ResponseField name="firstReceivedAt" type="string">
+  ISO 8601 UTC timestamp of when Fire **first** received this report. Stable across retries.
+</ResponseField>
+
+<ResponseField name="message" type="string">
+  Human-readable summary.
+</ResponseField>
+
+<ResponseExample>
+```json 202 — accepted (new step, queued)
+{
+  "received": true,
+  "duplicate": false,
+  "eventId": "b1f2c3d4-5e6f-5a7b-8c9d-0e1f2a3b4c5d",
+  "webhookEventId": "9e6c8af8-af80-4967-9422-c096ab43c0e7",
+  "status": "queued",
+  "firstReceivedAt": "2026-06-14T18:46:00.512Z",
+  "message": "Event accepted and queued for processing."
+}
+```
+
+```json 202 — duplicate (same order + channelCode + providerEventId + status)
+{
+  "received": true,
+  "duplicate": true,
+  "eventId": "b1f2c3d4-5e6f-5a7b-8c9d-0e1f2a3b4c5d",
+  "webhookEventId": "9e6c8af8-af80-4967-9422-c096ab43c0e7",
+  "status": "processed",
+  "firstReceivedAt": "2026-06-14T18:46:00.512Z",
+  "message": "Event already received; no action needed."
+}
+```
+
+```json 400 — validation error (e.g. neither orderId nor externalOrderId)
+{
+  "success": false,
+  "error": "VALIDATION_ERROR",
+  "message": "At least one of orderId or externalOrderId is required"
+}
+```
+
+```json 401 — missing or invalid API key
+{
+  "success": false,
+  "error": "UNAUTHORIZED",
+  "message": "API key required. Use x-api-key: pk_live_... header"
+}
+```
+
+```json 403 — missing scope, wrong tenant, or channel mismatch
+{
+  "success": false,
+  "error": "FORBIDDEN",
+  "message": "channelCode RAPPI does not match the order's channel"
+}
+```
+
+```json 404 — order not found
+{
+  "success": false,
+  "error": "NOT_FOUND",
+  "message": "No order matched the provided orderId / externalOrderId for this vendor."
+}
+```
+
+```json 409 — orderId and externalOrderId resolve to different orders
+{
+  "success": false,
+  "error": "CONFLICT",
+  "message": "orderId and externalOrderId resolve to different orders. Send one, or send both pointing at the same order."
+}
+```
+
+```json 503 — auth store temporarily unreachable (retry)
+{
+  "success": false,
+  "error": "SERVICE_UNAVAILABLE",
+  "message": "API key verification is temporarily unavailable (auth store unreachable). Retry the request."
+}
+```
+</ResponseExample>
+
+
+### `400` for an invalid `delivery`
+
+```json
+{
+  "success": false,
+  "error": "VALIDATION_ERROR",
+  "details": [
+    { "path": ["delivery", "courier", "vehicleType"], "message": "must be one of: motorcycle, bicycle, car, walking, other" }
+  ]
+}
+```
+
+## Checking the outcome
+
+Because processing is asynchronous, the `202` only confirms the event was **queued**. To see whether the order mirror was updated, poll the companion status endpoint with the `webhookEventId` returned by the `202`:
+
+```
+GET https://app.fire.rest/api/v1/webhooks/events/{webhookEventId}
+x-api-key: <your webhooks:aggregator key>
+```
+
+<ResponseField name="status" type="string">
+  Queue lifecycle: `queued` → `processing` → `processed` (done) · `failed` / `dead` (gave up after retries) · `retry` (waiting for the next attempt) · `ignored` (handled, no action needed — e.g. a duplicate).
+</ResponseField>
+<ResponseField name="attempts" type="number">Processing attempts so far.</ResponseField>
+<ResponseField name="result" type="object | null">On success, the worker outcome — e.g. `{ "channelCode": "RAPPI", "status": "on_route", "deliveryStatus": "in_transit", "homologated": true }`. `homologated: false` means your channel has no mapping for that status yet; `deliveryStatus: null` means the status does not move the delivery.</ResponseField>
+<ResponseField name="error" type="object | null">`{ "message": "…" }` when the last attempt failed; `null` otherwise.</ResponseField>
+
+A `404` is returned for unknown ids — or ids that belong to another tenant — with no existence leak. Authenticate with the same `webhooks:aggregator` key you used for the event.
+
+## Idempotency & the journey
+
+Fire deduplicates on the order plus **`(channelCode, providerEventId)` and the `status`** — *not* on a Fire-emitted `eventId`. This is what makes the journey work while keeping retries clean:
+
+| Scenario | Result |
+|---|---|
+| `courier_assigned`, then `on_route`, then `delivered` — different `status` (and `providerEventId`), same order | each is a **new step** → `202` `duplicate:false` |
+| The **same** report resent — same order, same `(channelCode, providerEventId)`, same `status` | `202` `duplicate:true` — existing record returned, not re-processed |
+| Neither `orderId` nor `externalOrderId` sent | `400` |
+| Order not found for this vendor | `404` |
+| `orderId` and `externalOrderId` resolve to different orders | `409` |
+| `channelCode` ≠ the order's channel, or key not for this vendor | `403` |
+| Auth store momentarily unreachable | `503` — transient, **retry** |
+
+<Note>
+  **A different `status` is never a duplicate.** Because aggregators legitimately report many statuses for one delivery, two reports with the same `(channelCode, providerEventId)` but a **different `status`** are two distinct steps — Fire stores both. Keep `providerEventId` unique per status report to avoid accidentally replaying a step.
+</Note>
+
+## The order mirror
+
+Once processed, the status is mirrored onto the order's `aggregator` block, with the full journey kept in `history` (ordered by `occurredAt`). The block carries two statuses:
+
+- **`status`**: your raw status, exactly as you sent it. It is the step with the latest `occurredAt`, as before.
+- **`deliveryStatus`**: Fire's delivery status, translated from your statuses. `deliveryStatusAt` is the `occurredAt` of the step that set it. Each `history[]` step carries its own `deliveryStatus` when it has one.
+
+```json orders.aggregator
+{
+  "channelCode": "RAPPI",
+  "status": "settlement_done",
+  "occurredAt": "2026-06-14T19:30:00.000Z",
+  "deliveryStatus": "delivered",
+  "deliveryStatusAt": "2026-06-14T19:07:00.000Z",
+  "history": [
+    { "status": "courier_assigned", "occurredAt": "2026-06-14T18:46:00.000Z", "deliveryStatus": "courier_assigned" },
+    { "status": "on_route",         "occurredAt": "2026-06-14T18:52:00.000Z", "deliveryStatus": "in_transit" },
+    { "status": "delivered",        "occurredAt": "2026-06-14T19:07:00.000Z", "deliveryStatus": "delivered" },
+    { "status": "settlement_done",  "occurredAt": "2026-06-14T19:30:00.000Z" }
+  ]
+}
+```
+
+In the example, `settlement_done` is the latest raw status but does not move the delivery, so the order stays `delivered`.
+
+### How `deliveryStatus` is decided
+
+- Only steps with a delivery status count. A status that does not move the delivery, or is not mapped yet, stays in `history` without `deliveryStatus`.
+- The final statuses (`delivered`, `cancelled`, `failed`) close the delivery: the **first** final step by `occurredAt` wins and a later step cannot reopen it. A `delivered` followed by a `cancelled` stays `delivered`.
+- If there is no final step, the step with the latest `occurredAt` wins; on a tie, the one further along the delivery.
+- It is recomputed from the whole journey on every report, so reports that arrive out of order land in the right place.
+- If no step is mapped, `deliveryStatus` and `deliveryStatusAt` are not present. Orders reported before the mapping existed look exactly as before.
+
+### Fire's delivery statuses
+
+| `deliveryStatus` | Meaning |
+|---|---|
+| `pending` | The delivery is confirmed; no courier yet. |
+| `searching_courier` | Looking for a courier, also after a courier was released. |
+| `courier_assigned` | A courier took the delivery and is heading to the store. |
+| `courier_at_store` | The courier is at the store. |
+| `ready_for_pickup` | The order is ready for the courier to collect. |
+| `in_transit` | The courier has the order and is on the way. |
+| `at_destination` | The courier arrived at the customer. |
+| `returning` | The courier is taking the order back to the store. |
+| `delivered` | **Final.** Delivered to the customer. |
+| `cancelled` | **Final.** The delivery was cancelled. |
+| `failed` | **Final.** The delivery could not be completed (for example, it was returned to the store). |
+
+<Note>
+  **The mapping is per channel, the same for every account.** The same raw code can mean different things for two channels, but a code of your channel means the same in every account. The Fire team maintains it: agree the list of codes with them before going live. A code without a mapping is flagged so it can be mapped; the reports already received with it are kept as sent.
+</Note>
+
+Display labels, both Fire's statuses and your raw texts, are resolved at display time in Fire's screens; the stored values never change.
+
+## Migrating from v1
+
+1. Change the URL to `/api/v2/webhooks/aggregators/order-status`. The API key is the same.
+2. Move the delivery details you sent in `metadata` to the `delivery` field, with the names in the table.
+3. The rest of the body does not change. The same `providerEventId` sent to v1 and to v2 counts as the same report (it is not duplicated).
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Inject order" icon="paper-plane" href="/en/api-reference/orders">
+    The order injection endpoint that creates the order this status references.
+  </Card>
+  <Card title="KDS order status" icon="kitchen-set" href="/en/api-reference/kds-order-status">
+    The sibling inbound webhook for kitchen state — same async + queue model, but Fire-emitted `eventId` and anti-regression.
+  </Card>
+  <Card title="Fiscal callback" icon="receipt" href="/en/api-reference/fiscal-callback">
+    The fiscal inbound webhook — same async + idempotency envelope.
+  </Card>
+  <Card title="Authentication" icon="lock" href="/en/authentication">
+    How API keys, scopes, and vendor binding work.
+  </Card>
+</CardGroup>
