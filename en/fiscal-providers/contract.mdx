@@ -49,8 +49,8 @@ key and there would be nothing to compare.
 </Note>
 
 <Warning>
-  **This key does not travel to the provider.** The call going out to them carries only
-  `x-api-key` and `Content-Type`. If you implement deduplication on the provider side, do it by
+  **This key does not travel to the provider.** The call going out to them carries
+  `x-api-key`, `Content-Type` and the additional headers the account configures. If you implement deduplication on the provider side, do it by
   `orderCode`.
 </Warning>
 
@@ -113,9 +113,14 @@ providers— is the content of `document`, and its fields are defined by the acc
 </Warning>
 
 **Synchronous.** This call sits on the critical path of the sale: the register is waiting for the
-numbers to print. Target latency budget: **under 3 seconds**. FIRE waits as long as the account
-configures for the vendor —between 1 and 8 seconds, 2.8 by default— and, if there is no answer by
-then, records the numbering as pending.
+numbers to print. Target latency budget: **under 3 seconds**.
+
+**How long we wait.** Fire waits at most the timeout configured for the vendor: 2.8 s by default,
+between 1 and 5 s, **never more than 5 s**. No answer in that time is `PENDING` for us (you may have
+numbered). After 5 infrastructure failures in a row —no answer, `5xx`, `408` or `429`— Fire stops
+calling you for that vendor for 30 seconds, and then sends a single sale as a test; one answer is
+enough to resume. The count is kept by each Fire server: during an outage you can receive more than 5
+calls and more than one test sale. Business rejections and configuration errors don't count.
 
 ### 2.2 Healthcheck
 
@@ -372,7 +377,9 @@ There are two key-value blocks, at different levels and with different purposes:
 - **`metadata`** (root) — attributes of the **sale**, variable: the ones that change on every
   transaction and that some regime requires declaring.
 
-Both are **opaque**: FIRE neither interprets nor validates them.
+Both are **opaque**: FIRE does not interpret them. The store one arrives as it was loaded in the
+backoffice. The sale one may be absent: which keys travel depends on the country and the point of
+sale, so agree on them with the account before requiring them.
 
 #### This is how the store's is loaded
 
@@ -493,6 +500,13 @@ the date with its time and the buyer's identification.
 
 #### `totals` — what was charged
 
+<Note>
+  **When the sale has no breakdown.** With numbering at injection, if the order has no `taxes`,
+  Fire sends a single `IVA` entry at the country rate: the base is what was charged minus the VAT
+  (`total − taxValue`), discounts included, and `subtotalWithoutTaxes` is that same base, so base +
+  VAT = total. If the VAT does not match that rate, `taxes` is not sent.
+</Note>
+
 <Tabs>
   <Tab title="Ecuador (EC)">
     Currency **`USD`**. Today, a single tax: **`IVA` at 15%**.
@@ -544,8 +558,8 @@ It arrives **whole, exactly as the point of sale built it**. It is not a fiscal 
 brings data no authority has any use for.
 
 <Note>
-  **`govIdType` comes from a closed catalog.** These are all the values FIRE emits, and no others
-  will arrive:
+  **`govIdType` comes from the FIRE document catalog.** These are the values for Ecuador, Colombia
+  and Chile; in other countries you get the code from that country's catalog:
 
   | Value | What it is | Where it applies |
   |---|---|---|
@@ -554,6 +568,9 @@ brings data no authority has any use for.
   | `RUC` | Registro Único de Contribuyentes | Ecuador |
   | `CC` | citizenship card | Colombia |
   | `NIT` | Número de Identificación Tributaria | Colombia |
+  | `RUT` | Rol Único Tributario (tax ID) | Chile |
+  | `CE` | foreigner ID card | Colombia |
+  | `PASSPORT` | passport | Ecuador, Colombia |
 
   Translating them into the code your authority requires is part of your implementation, just like
   the rest of the translation into the regime's language.
@@ -568,6 +585,15 @@ brings data no authority has any use for.
   **`govIdType` and `govIdNumber` appear twice**: at the root and inside `billingInformation`.
   When they differ, **the billing one wins** — it is the document the customer asked for on their
   invoice.
+</Note>
+
+<Note>
+  **Final consumer with the account rule.** If the account has the final-consumer rule on and the
+  sale is one, `govIdType` arrives as `FINAL_CONSUMER` and `govIdNumber` with the configured number
+  (or `00000000000`), **at the root and in `billingInformation`**, even if the register sent a `CC`
+  or `CI` that failed validation (for example, a 5-digit ID). In that case their personal data does
+  not arrive either: last name, email, phone, address, `additionalInfo.fiscal` and
+  `billingInformation.businessName` come empty, except the ones the account has configured.
 </Note>
 
 <Tabs>
@@ -899,6 +925,10 @@ have other fields, other types or other requirements.
 | Brazil (SEFAZ) | `protocolo` | text | | It comes with the authorization: it would be required in Callback, not in Numbering |
 | Argentina (ARCA) | `cae` | text | 14 | |
 | Argentina (ARCA) | `puntoVenta` | number | | |
+| Chile (SII) | `folio` | number | | |
+| Chile (SII) | `tipoDte` | number | | `39` boleta, `33` factura |
+| Chile (SII) | `ted` | text | | The electronic stamp |
+| Chile (SII) | `trackId` | text | | Comes after sending to the authority: used in the callback |
 
 A response that meets an Argentina list like the one above:
 
@@ -916,6 +946,18 @@ A response that meets an Argentina list like the one above:
 
 `cae` and `puntoVenta` are validated against the list. `fechaVtoCae`, `numeroComprobante` and
 `tipoComprobante` are not in it: they are accepted and stored as they came, numbers included.
+
+And one for Chile. The stamp also goes in `graphic.ted`, which is what gets printed:
+
+```json
+"documentNumber": "12345",
+"document": {
+  "folio": 12345,
+  "tipoDte": 39,
+  "ted": "<TED version=\"1.0\">…</TED>"
+},
+"graphic": { "ted": "<TED version=\"1.0\">…</TED>" }
+```
 
 #### Why key-value and not a common model
 

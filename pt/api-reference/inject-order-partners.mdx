@@ -1,0 +1,885 @@
+---
+title: "Injetar pedido (parceiros)"
+api: "POST https://app.fire.rest/api/v1/adapters/xmart/stores/orders"
+description: "Recebe no Fire um pedido do X-MART Gateway, no formato Fire. A loja vem do corpo e a conta é resolvida a partir da loja."
+authMethod: "bearer"
+---
+
+Injeta no Fire um pedido que chega do **X-MART Gateway**. É o adapter dedicado a esse integrador:
+o corpo é o mesmo, no formato Fire, que o de [Criar pedido (v1)](/pt/api-reference/create-order),
+e o pedido passa pelo mesmo núcleo: mesmas validações, mesmo dia de negócio, mesmos impostos,
+mesmo documento fiscal e mesmos [eventos](/pt/events/overview).
+
+O que muda em relação a `create-order`:
+
+- **A loja vem do corpo.** O Fire a busca por `store.code` + `store.vendorId`. A rota não leva o
+  código da loja, embora fique sob `/stores/`.
+- **A conta é resolvida a partir da loja**, não a partir da API key nem do `accountId` do corpo.
+- **O canal numérico legado é traduzido.** Se o pedido não traz `channel.code` mas traz
+  `channelId` (o id numérico com que o X-MART junta canal e serviço), o Fire o traduz para canal +
+  serviço. Se não o reconhecer, o pedido é criado mesmo assim.
+- **A resposta `201` traz `_adapter: "xmart"`.**
+
+## Autenticação
+
+<ParamField header="x-api-key" type="string" required>
+  Sua API key do Fire (`pk_live_...`) com escopo `orders:write`. Também é aceito
+  `Authorization: Bearer pk_live_...`; se chegarem os dois, vale `x-api-key`. A key **deve estar
+  associada a uma conta e a um vendor**: uma key sem conta é rejeitada com `403`.
+</ParamField>
+
+<ParamField header="Content-Type" type="string" required>
+  `application/json`.
+</ParamField>
+
+## Corpo
+
+O corpo é o JSON do pedido, **sem envelope** (não `{ "payload": { ... } }`). Os valores vão como
+números decimais (`22.9`). Campos que não aparecem nesta página não causam erro.
+
+### Primeiro nível
+
+<ParamField body="orderId" type="string" required>
+  Identificador do pedido no seu sistema (o **id externo**). Junto com `store.vendorId` é a chave
+  de duplicados: ver [Duplicados](#duplicados). É o id que você usa depois para
+  [cancelar](/pt/api-reference/cancel-order-partners).
+</ParamField>
+
+<ParamField body="orderCode" type="string" required>
+  Código legível do pedido. Não pode vir vazio. **Não é único**: dois pedidos podem compartilhar o
+  `orderCode`; os duplicados são detectados pelo `orderId`.
+</ParamField>
+
+<ParamField body="accountId" type="number" required>
+  Número da conta. Tem que ser um número (`100`, não `"100"`). O Fire resolve a conta do pedido a
+  partir da loja, não deste campo.
+</ParamField>
+
+<ParamField body="account" type="string" required>
+  Nome da conta.
+</ParamField>
+
+<ParamField body="createdAt" type="string" required>
+  Data da venda no seu sistema, por exemplo `2026-04-17T15:41:55.000Z`. Não define o dia de
+  negócio: o pedido toma o dia de negócio aberto da loja.
+</ParamField>
+
+<ParamField body="selectedShippingMethod" type="string" required>
+  `delivery` ou `pickup`, em minúsculas. Qualquer outro valor (inclusive `DELIVERY`) é `400`.
+</ParamField>
+
+<ParamField body="store" type="object" required>
+  A loja do pedido.
+  <Expandable title="store">
+    <ParamField body="code" type="string" required>Código da loja. Junto com `vendorId`, identifica a loja.</ParamField>
+    <ParamField body="vendorId" type="string | number" required>Vendor da loja. É necessário porque um mesmo código de loja pode existir em vários países.</ParamField>
+    <ParamField body="id" type="string | number" required>Id da loja no seu sistema. É guardado como referência externa; não é usado para buscar a loja.</ParamField>
+    <ParamField body="name" type="string">Nome da loja. Só é usado se a loja não tiver nome cadastrado no Fire.</ParamField>
+    <ParamField body="vendorName" type="string">Nome do vendor, se o Fire não o tiver registrado.</ParamField>
+    <ParamField body="latitude" type="number">Latitude. Tem prioridade sobre a localização cadastrada no Fire.</ParamField>
+    <ParamField body="longitude" type="number">Longitude. Idem.</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="client" type="object" required>
+  O cliente.
+  <Expandable title="client">
+    <ParamField body="uid" type="string" required>Identificador do cliente. Aceita `""`. Nos canais `KIOSK`, `COUNTER` e `POS`, o Fire o trata como um cliente anônimo.</ParamField>
+    <ParamField body="name" type="string" required>Nome.</ParamField>
+    <ParamField body="lastName" type="string" required>Sobrenome.</ParamField>
+    <ParamField body="email" type="string">E-mail.</ParamField>
+    <ParamField body="phone" type="string">Telefone.</ParamField>
+    <ParamField body="govIdType" type="string">Tipo de documento (`CPF`, `CNPJ`, `CEDULA`, `RUC`, `FINAL_CONSUMER`…).</ParamField>
+    <ParamField body="govIdNumber" type="string">Número do documento.</ParamField>
+    <ParamField body="govIdTypeExternal" type="string">Tipo de documento no seu sistema.</ParamField>
+    <ParamField body="externalId" type="string">Id do cliente no seu sistema.</ParamField>
+    <ParamField body="additionalInfo" type="object">Dados adicionais do cliente.</ParamField>
+    <ParamField body="billingInformation" type="object">Dados de faturamento. Ver [Dados fiscais](#dados-fiscais).</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="channel" type="object">
+  O canal de venda. É a fonte principal do canal: ver "Canal e serviço", abaixo.
+  <Expandable title="channel">
+    <ParamField body="code" type="string">Código do canal (`KIOSK`, `APP`, `WEB`…).</ParamField>
+    <ParamField body="uid" type="string">UID do canal.</ParamField>
+    <ParamField body="metadata" type="object">Metadata adicional.</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="service" type="object">
+  O serviço (fulfillment) do pedido.
+  <Expandable title="service">
+    <ParamField body="code" type="string">Código do serviço (`DINE_IN`, `TAKEAWAY`, `DELIVERY`…).</ParamField>
+    <ParamField body="uid" type="string">UID do serviço.</ParamField>
+    <ParamField body="metadata" type="object">Metadata adicional.</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="channelId" type="number">
+  Legado. Id numérico do X-MART que junta canal e serviço. Só é usado se faltar `channel.code`.
+</ParamField>
+
+<ParamField body="channelName" type="string">
+  Legado. Último recurso para o código do canal, se não houver `channel.code` nem `channelId`
+  reconhecido.
+</ParamField>
+
+<ParamField body="device" type="object">
+  O equipamento que registrou o pedido.
+  <Expandable title="device">
+    <ParamField body="uid" type="string">UID do equipamento. Identifica a estação do pedido.</ParamField>
+    <ParamField body="name" type="string">Nome do equipamento.</ParamField>
+    <ParamField body="platform" type="string">Plataforma (`android`, …).</ParamField>
+    <ParamField body="metadata" type="object">Metadata adicional (por exemplo `ip`).</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="operator" type="object">
+  A pessoa que registrou o pedido no caixa.
+  <Expandable title="operator">
+    <ParamField body="uid" type="string">UID do operador.</ParamField>
+    <ParamField body="name" type="string">Nome de exibição do operador.</ParamField>
+    <ParamField body="session" type="object">
+      Sessão ativa.
+      <Expandable title="session">
+        <ParamField body="uid" type="string">UID da sessão.</ParamField>
+      </Expandable>
+    </ParamField>
+    <ParamField body="metadata" type="object">Metadata adicional do operador.</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="orderComment" type="string">Comentário do pedido.</ParamField>
+
+<ParamField body="additionalInfo" type="object">
+  Dados adicionais do pedido. O Fire lê as chaves abaixo; o resto é guardado como está.
+  <Expandable title="additionalInfo">
+    <ParamField body="orderCode" type="string">
+      O número curto que o cliente vê para retirar o pedido, por exemplo `21K`. Aparece na
+      cozinha e, no Brasil, é impresso como **Senha** no comprovante. É diferente do `orderCode`
+      da raiz, que é o código do pedido. Se faltar, o comprovante sai sem senha.
+    </ParamField>
+    <ParamField body="kiosk" type="object">
+      Dados do quiosque que recebeu o pedido.
+      <Expandable title="kiosk">
+        <ParamField body="buzzer_name" type="string">Nome pelo qual o cliente é chamado. No Brasil é impresso como **Nome** no comprovante.</ParamField>
+        <ParamField body="invoice_print" type="boolean">Se o comprovante da venda é impresso. Com `false`, não é impresso.</ParamField>
+        <ParamField body="invoice_email" type="string">E-mail para onde o comprovante é enviado. Vazio se o cliente não pediu.</ParamField>
+        <ParamField body="ip" type="string">IP do quiosque. Ajuda o suporte a localizar o equipamento.</ParamField>
+      </Expandable>
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="shippingMethod" type="object">
+  Dados de entrega e retirada. Ver [Entrega e retirada](#entrega-e-retirada).
+</ParamField>
+
+<ParamField body="order" type="object" required>
+  `products[]` com pelo menos um produto. Ver [Produtos](#produtos).
+</ParamField>
+
+<ParamField body="payments" type="object" required>
+  `totals[]` e `paymentMethods[]`, com pelo menos um item cada. Ver [Pagamentos](#pagamentos).
+</ParamField>
+
+### Canal e serviço
+
+A fonte principal é `channel.code` para o canal e `service.code` para o serviço. Se faltar
+`channel.code` e chegar `channelId`, o Fire traduz esse id numérico para canal + serviço de acordo
+com a configuração de canais do Fire. Se não houver `channel.code` nem `channelId` reconhecido, o
+canal vem de `channelName`; e se não houver `service.code`, o serviço vem da tradução ou de
+`selectedShippingMethod`.
+
+A resolução do canal **nunca rejeita o pedido**: um `channelId` que o Fire não reconhece não é um
+erro.
+
+### Produtos
+
+`order.products[]` precisa de pelo menos um produto.
+
+<ParamField body="order.products[]" type="object[]" required>
+  <Expandable title="products[]">
+    <ParamField body="productId" type="string" required>Id do produto.</ParamField>
+    <ParamField body="product" type="string" required>Nome do produto.</ParamField>
+    <ParamField body="quantity" type="integer" required>Quantidade. Inteiro positivo.</ParamField>
+    <ParamField body="price" type="object" required>
+      `unitPrice` e `totalPrice`, ambos obrigatórios. `totalPrice` vai já multiplicado por
+      `quantity`.
+      <Expandable title="unitPrice / totalPrice">
+        <ParamField body="currencyCode" type="string" required>Moeda.</ParamField>
+        <ParamField body="total" type="number" required>Preço com impostos.</ParamField>
+        <ParamField body="subtotalWithoutTaxes" type="number">Preço sem impostos. É a base do imposto e do desconto.</ParamField>
+        <ParamField body="discountsValue" type="number">Desconto da linha, como valor.</ParamField>
+        <ParamField body="taxesPercentage" type="number">Percentual de imposto (caminho de um só imposto). Com este campo, o Fire recalcula o imposto sobre a base.</ParamField>
+        <ParamField body="taxValue" type="number">Valor total de impostos.</ParamField>
+        <ParamField body="taxes" type="object[]">
+          Impostos detalhados (`name`, `rate`, `amount`, `base`, `metadata`). Se vierem, têm
+          prioridade sobre `taxesPercentage`. **No Brasil, não os envie**: com `taxes[]` em
+          qualquer nó, o Fire respeita os seus impostos e não calcula os dele. Veja
+          [Impostos no Brasil](#impostos-no-brasil).
+        </ParamField>
+      </Expandable>
+    </ParamField>
+    <ParamField body="modifierGroups" type="object[]">
+      Grupos de modificadores. Cada grupo leva `id` (obrigatório), `description` e
+      `selectedModifiers[]`; **cada modificador tem a mesma forma de um produto** (`productId`,
+      `product`, `quantity`, `price`) e pode ter os seus próprios `modifierGroups`. O preço de um
+      modificador é separado do preço do seu produto.
+
+      **Quantidade.** A `quantity` do modificador já vai multiplicada pela quantidade do produto
+      pai, e `totalPrice.total = unitPrice.total × quantity`. A soma de `totalPrice.total` de
+      produtos e modificadores tem que dar o total do pedido; se não fechar, a regra
+      `ORDER_NOT_BALANCED` o rejeita. Veja o exemplo do combo por 2 unidades abaixo.
+    </ParamField>
+    <ParamField body="type" type="string" default="PRODUCT">
+      `PRODUCT`, `COMBO` ou `PACKAGING`; em modificadores, `MODIFIER` ou `PRODUCT`. Envie o tipo do menu sincronizado: se o produto está no catálogo da Fire, o pedido é salvo e emitido com o tipo do menu mesmo que você envie outro. Se o seu vendor ativou a regra de tipo de produto, um tipo diferente ou ausente pode rejeitar o pedido com `PRODUCT_TYPE_MISMATCH`. Com essa regra ativada, `type` é obrigatório em cada produto e modificador: um sem `type` é rejeitado mesmo que o produto não esteja no catálogo.
+    </ParamField>
+    <ParamField body="rewardId" type="string | null">Código da recompensa ou promoção, se houver.</ParamField>
+    <ParamField body="productComment" type="string">Comentário do produto.</ParamField>
+    <ParamField body="additionalInfo" type="object">Códigos do produto, por exemplo `externalCode`, `ncm` ou CFOP. No Brasil, `ncm` é só informativo: o Fire calcula com o NCM do catálogo.</ParamField>
+  </Expandable>
+</ParamField>
+
+**Combo por 2 unidades.** O combo vai com preço `0` e o valor nos seus modificadores. Como o
+produto pai leva `quantity: 2`, cada modificador vai com `quantity: 2` e o seu `totalPrice.total`
+é o dobro do unitário. A soma dos modificadores (24.2 + 16.8 + 18.8 + 33.6) é o total do pedido,
+93.4:
+
+```json
+"order": {
+  "products": [{
+    "productId": "big-box-crunch-salad", "product": "Big Box Crunch Salad", "quantity": 2,
+    "price": {
+      "unitPrice":  { "currencyCode": "BRL", "total": 0 },
+      "totalPrice": { "currencyCode": "BRL", "total": 0 }
+    },
+    "modifierGroups": [
+      { "id": "g-main",  "selectedModifiers": [{ "productId": "crunch-salad",  "product": "Crunch Salad",      "quantity": 2, "price": { "unitPrice": { "currencyCode": "BRL", "total": 12.1 }, "totalPrice": { "currencyCode": "BRL", "total": 24.2 } } }] },
+      { "id": "g-side",  "selectedModifiers": [{ "productId": "2-tiras",       "product": "2 Tiras de Frango", "quantity": 2, "price": { "unitPrice": { "currencyCode": "BRL", "total": 8.4 },  "totalPrice": { "currencyCode": "BRL", "total": 16.8 } } }] },
+      { "id": "g-fries", "selectedModifiers": [{ "productId": "batata-grande", "product": "Batata Grande",     "quantity": 2, "price": { "unitPrice": { "currencyCode": "BRL", "total": 9.4 },  "totalPrice": { "currencyCode": "BRL", "total": 18.8 } } }] },
+      { "id": "g-drink", "selectedModifiers": [{ "productId": "coca-700",      "product": "Coca Cola 700 ml",  "quantity": 2, "price": { "unitPrice": { "currencyCode": "BRL", "total": 16.8 }, "totalPrice": { "currencyCode": "BRL", "total": 33.6 } } }] }
+    ]
+  }]
+},
+"payments": { "totals": [{ "currencyCode": "BRL", "total": 93.4 }] }
+```
+
+Um erro frequente é enviar o modificador com `quantity: 1` e `totalPrice.total: 16.8` quando o
+pai leva 2 unidades: os nós somam menos que o total declarado e o pedido fica desbalanceado.
+
+### Pagamentos
+
+<ParamField body="payments.totals[]" type="object[]" required>
+  Totais do pedido. Pelo menos um.
+  <Expandable title="totals[]">
+    <ParamField body="currencyCode" type="string" required>Moeda. Uma entrada em `Points` (resgate de pontos) não conta como total do pedido.</ParamField>
+    <ParamField body="total" type="number" required>Total do pedido, sem frete nem encargos extras.</ParamField>
+    <ParamField body="subtotalWithoutTaxes" type="number">Subtotal sem impostos.</ParamField>
+    <ParamField body="taxValue" type="number">Impostos.</ParamField>
+    <ParamField body="discountsValue" type="number">Desconto do pedido.</ParamField>
+    <ParamField body="taxes" type="object[]">Impostos detalhados (`amount` e `base`). **No Brasil, não os envie**: desativam o cálculo do Fire. Veja [Impostos no Brasil](#impostos-no-brasil).</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="payments.paymentMethods[]" type="object[]" required>
+  Os pagamentos do pedido. Pelo menos um.
+  <Expandable title="paymentMethods[]">
+    <ParamField body="method" type="string">
+      **A forma de pagamento**: o código da forma da conta, em maiúsculas (`CASH`, `CREDIT`,
+      `DEBIT`, `DIGITAL`, `IFOOD`…). Opcional, mas **recomendado**. Se faltar, o Fire a deduz do
+      catálogo de processadores da conta e, se o processador não estiver lá, usa `processor` em
+      maiúsculas. Um pedido nunca é rejeitado por isso.
+    </ParamField>
+    <ParamField body="processor" type="string" required>
+      **Quem processou a cobrança**: por exemplo `PIX` ou o agregador. É guardado como veio, sem
+      passar para maiúsculas, e vai assim nos eventos. Os processadores de cada forma são
+      publicados em [Configuração de formas de pagamento (v2)](/pt/api-reference/payment-methods-config-v2).
+    </ParamField>
+    <ParamField body="currencyCode" type="string" required>Moeda.</ParamField>
+    <ParamField body="transactionStatus" type="string" required>
+      Status do pagamento. `APPROVED` o aprova; decide o status do pedido: ver
+      [Status do pedido](#status-do-pedido).
+    </ParamField>
+    <ParamField body="totalBill" type="number" required>Valor cobrado com este pagamento. Número, não string. A soma dos `totalBill` do pedido tem que ser igual a `payments.totals[0].total`.</ParamField>
+    <ParamField body="changeAmount" type="number | null">
+      Troco. Aceita um número ou uma string numérica (`"38.03"`); negativo é `400`. Para pagamentos
+      que não são em dinheiro, `0`.
+    </ParamField>
+    <ParamField body="customerCashAmount" type="string | number">Dinheiro entregue pelo cliente.</ParamField>
+    <ParamField body="exactPayment" type="boolean" default="false">Se o cliente pagou o valor exato.</ParamField>
+    <ParamField body="paymentMethodCode" type="string">
+      Código da forma no seu sistema. `AGGREGATOR_DISCOUNT` marca um desconto pago pelo agregador:
+      ver abaixo. Se faltar, é usado `externalPaymentMethodId`.
+    </ParamField>
+    <ParamField body="externalPaymentMethodId" type="string">Alternativa a `paymentMethodCode`.</ParamField>
+    <ParamField body="transactionId" type="string">Id da transação.</ParamField>
+    <ParamField body="referenceNumber" type="string | null">Número de referência.</ParamField>
+    <ParamField body="transactionType" type="string">Tipo de transação.</ParamField>
+    <ParamField body="authorizationCode" type="string">Código de autorização.</ParamField>
+    <ParamField body="transactionDate" type="object">Data da transação: `date`, `timeZoneName`, `timeZoneType`.</ParamField>
+    <ParamField body="mid" type="string | null">MID do estabelecimento.</ParamField>
+    <ParamField body="tid" type="string | null">TID do terminal.</ParamField>
+    <ParamField body="voucher" type="string | null">Comprovante.</ParamField>
+    <ParamField body="acquirer" type="object">Credenciadora: `code`, `name`, `cnpj` e outras chaves que você precisar.</ParamField>
+    <ParamField body="card" type="object | null">Dados do cartão (por exemplo `brand`, `bin`).</ParamField>
+    <ParamField body="cardBrand" type="string | null">Bandeira do cartão. É guardada dentro de `card`.</ParamField>
+    <ParamField body="externalCardBrandId" type="string | null">Id da bandeira no processador. É guardado dentro de `card`.</ParamField>
+    <ParamField body="idAuth" type="string | null">Número de autorização (NFC-e).</ParamField>
+    <ParamField body="receiptCustomer" type="string | null">Via do cliente do comprovante.</ParamField>
+    <ParamField body="receiptMerchant" type="string | null">Via do estabelecimento do comprovante.</ParamField>
+    <ParamField body="additionalInfo" type="object">Dados adicionais do pagamento.</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="payments.shippingCost[]" type="object[]">
+  Custo de frete (`total`, `subtotalWithoutTaxes`, `taxValue`, `currencyCode`…). Tem que ser um
+  array; outro valor é ignorado.
+</ParamField>
+
+<ParamField body="payments.extraCharges[]" type="object[]">
+  Cobranças extras, com a mesma forma: o que é cobrado acima do total (taxa de serviço, gorjeta,
+  imposto sobre o pagamento). Não somam a `total`; somam aos pagamentos. Cada cobrança pode trazer
+  também `type`, `code` e `rate`, que saem nos eventos do pedido. Veja
+  [Cobranças extras](/pt/events/order-completed#cobranças-extras).
+
+  <Expandable title="extraCharges[n]">
+    <ParamField body="type" type="string">
+      O que é a cobrança: `SERVICE_FEE`, `TIP`, `PAYMENT_TAX` ou `OTHER` (sem distinguir
+      maiúsculas). Se você o envia, a Fire o respeita. **Um valor fora dessa lista não é
+      rejeitado** nesta porta: é ignorado e a cobrança é classificada como se você não o tivesse
+      enviado. Sem `type`, a Fire procura `description` nas cobranças configuradas para o canal na
+      sua conta (Backoffice: **Configurações › Canais › Cobranças**); se não há regra, a cobrança
+      sai como `OTHER` nos eventos.
+    </ParamField>
+    <ParamField body="code" type="string | null">
+      Código estável da cobrança (por exemplo `IGTF`). É mantido como chega. Se você não o envia e
+      a cobrança é classificada pela configuração do canal, sai o dessa regra; se não, `null`.
+    </ParamField>
+    <ParamField body="rate" type="number | string | null">
+      Taxa como fração (`0.03` = 3 %). Nos eventos sai como texto (`"0.03"`). Se você não a envia,
+      vale o mesmo que para `code`.
+    </ParamField>
+    <ParamField body="description" type="string">Texto da cobrança. É o que se procura nas cobranças do canal quando você não envia `type`.</ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="payments.discounts[]" type="object[]">Descontos do pedido.</ParamField>
+
+<ParamField body="payments.metadata.fiscal" type="object">
+  Totais fiscais do Brasil (`vNF`, `vBC`, `vICMS`, `vPIS`, `vCOFINS`, `vTotTrib`…), como números.
+  **Enviá-lo desativa o cálculo de impostos do Fire no Brasil**: o Fire respeita os seus totais e
+  não calcula nada. Envie-o só se o seu sistema já calcula os impostos. Veja
+  [Impostos no Brasil](#impostos-no-brasil).
+</ParamField>
+
+**A soma dos pagamentos é o total.** A soma de `paymentMethods[].totalBill` tem que ser igual a
+`payments.totals[0].total`. Se houve desconto, ele vai em `payments.discounts[]` e o total já o
+reflete: não o subtraia do `totalBill`. Um pedido com total 34.9 e um único pagamento de 29.9 fica
+desbalanceado.
+
+**Um PIX** vai como `method: "DIGITAL"` + `processor: "PIX"`:
+
+```json
+{ "method": "DIGITAL", "processor": "PIX", "currencyCode": "BRL", "transactionStatus": "APPROVED", "totalBill": 22.9, "changeAmount": 0 }
+```
+
+**Desconto do agregador.** Uma entrada com `paymentMethodCode: "AGGREGATOR_DISCOUNT"` não é um
+pagamento real: é um desconto financiado pelo agregador (por exemplo o iFood). Vai em
+`paymentMethods[]` junto com os pagamentos reais e o seu `totalBill` conta na soma dos pagamentos;
+fica fora do fechamento de caixa e do documento fiscal.
+
+**Dinheiro.** Em um pagamento `CASH` com `customerCashAmount`, o dinheiro entregue tem que cobrir a
+conta e `changeAmount` tem que ser a diferença. É assim que um caixa envia: o cliente entregou 20
+por uma conta de 19.9 e recebeu 0.1 de troco.
+
+```json
+{
+  "method": "CASH", "processor": "CASH", "currencyCode": "BRL", "transactionStatus": "APPROVED",
+  "transactionId": "BR-K118-POS-7-1761523432",
+  "customerCashAmount": 20, "totalBill": 19.9, "changeAmount": 0.1, "exactPayment": false,
+  "transactionDate": { "date": "2026-10-27T00:13:52.000Z", "timeZoneType": 0, "timeZoneName": "" }
+}
+```
+
+**Cartão.** Para o documento fiscal e o fechamento de caixa, um pagamento com cartão leva `method`
+(`CREDIT` ou `DEBIT`), o adquirente (`acquirer.name` e `acquirer.cnpj`), o cartão (`card.brand`,
+`card.bin`, `card.last_four_digits`), `authorizationCode`, `tid` e `transactionDate`. É assim que
+um quiosque envia um débito pelo SiTef (dados anonimizados). Se você confirmar o pagamento depois
+com [Confirmar pagamento](/pt/api-reference/confirm-payment), esses dados podem ir nessa chamada.
+
+```json
+{
+  "method": "DEBIT", "processor": "SiTef", "currencyCode": "BRL", "transactionStatus": "APPROVED",
+  "totalBill": 24.9, "changeAmount": 0, "customerCashAmount": 0, "exactPayment": false,
+  "transactionId": "BR-K203-09-1763563458", "authorizationCode": "1795099445424", "tid": "TF133700", "mid": "", "idAuth": "00",
+  "acquirer": { "code": "01027058000191", "name": "CIELO S.A. - INSTITUICAO DE PAGAMENTO", "cnpj": "01027058000191" },
+  "card": { "bin": "650000", "brand": "ELO", "last_four_digits": "1234", "holder": "", "mask": "", "external_card_brand_id": "" },
+  "transactionDate": { "date": "2026-11-19T14:44:18.000Z", "timeZoneType": 0, "timeZoneName": "" }
+}
+```
+
+### Impostos no Brasil
+
+No Brasil **você não envia impostos**: o Fire os calcula ao injetar o pedido. Envie os preços com
+`taxesPercentage: 0`, `taxValue: 0` e sem `taxes[]`, e deixe de fora `payments.metadata.fiscal`.
+Para cada linha com preço, o Fire resolve o NCM do produto no seu catálogo (por `productId`), toma
+a matriz do grupo fiscal da loja e adiciona ICMS, PIS, COFINS, IBS e CBS **antes de validar o
+pedido**. É assim que os quiosques e caixas do Brasil enviam em produção.
+
+Para o cálculo funcionar:
+
+- **A loja tem que estar em um grupo fiscal.** Se não estiver, o cálculo falha e o pedido é
+  guardado sem impostos. Configure em
+  [Configuração fiscal](/pt/manuals/backoffice/fiscal-configuration#grupos-fiscais).
+- **Cada produto e modificador com preço tem que estar no catálogo do Fire com uma categoria
+  fiscal**, que é a que carrega o NCM. Se algum faltar, o cálculo fica parcial: essa linha sai sem
+  impostos.
+- **O `additionalInfo.ncm` do produto não é usado para calcular.** É só informativo; você pode
+  enviá-lo ou não.
+
+<Warning>
+  Se o payload trouxer `payments.metadata.fiscal` ou `taxes[]` em qualquer nó (produto,
+  modificador ou totais), o Fire respeita esses impostos e **não calcula nada**. Envie-os só se o
+  seu sistema já calcula os impostos do Brasil por conta própria.
+</Warning>
+
+O que você envia por produto:
+
+```json
+"price": {
+  "unitPrice":  { "currencyCode": "BRL", "total": 24.9, "taxesPercentage": 0, "taxValue": 0 },
+  "totalPrice": { "currencyCode": "BRL", "total": 24.9, "taxesPercentage": 0, "taxValue": 0 }
+}
+```
+
+O que o Fire adiciona a essa linha depois do cálculo, e o que você vê no pedido e nos eventos:
+
+```json
+"taxes": [
+  { "name": "ICMS",   "rate": "0.04",   "base": "599000", "amount": "24000" },
+  { "name": "PIS",    "rate": "0.0165", "base": "599000", "amount": "9900"  },
+  { "name": "COFINS", "rate": "0.076",  "base": "599000", "amount": "45500" },
+  { "name": "IBS_UF", "rate": "0.0006", "base": "519600", "amount": "300"   },
+  { "name": "CBS",    "rate": "0.0054", "base": "519600", "amount": "2800"  }
+]
+```
+
+### Entrega e retirada
+
+`shippingMethod` leva um ou os dois blocos; o Fire guarda os que chegarem. O custo de frete não vai
+aqui, vai em `payments.shippingCost[]`.
+
+<ParamField body="shippingMethod.delivery" type="object">
+  Todos os campos são opcionais: `latitude`, `longitude`, `reference`, `country`, `city`,
+  `number`, `addressName`, `deliveryDate`, `mainStreet`, `secondaryStreet`, `propertyId`,
+  `zipCode`, `observationsAddress`, `numberContactAddress`, `nickName` e
+  `metadata.deliveryConfirmationCode`.
+</ParamField>
+
+<ParamField body="shippingMethod.pickup" type="object">
+  Todos os campos são opcionais: `storeAddress`, `scheduledTime`, `pickupDate`, `prepDate`,
+  `prepTimeUnit`, `prepTime`, `carryOutOptions`, `propertyId`.
+</ParamField>
+
+### Dados fiscais
+
+Os dados do comprador para o documento fiscal vêm de `client.billingInformation` e, se não
+estiverem lá, de `client`:
+
+| Chave de `billingInformation` | Uso |
+|---|---|
+| `govIdType` | Tipo de documento. Tem prioridade sobre `client.govIdType` |
+| `govIdNumber` | Número do documento. Tem prioridade sobre `client.govIdNumber` |
+| `name`, depois `businessName` | Nome. Se faltar, `client.name` + `client.lastName` |
+| `email` | E-mail. Se faltar, `client.email` |
+| `address` | Endereço |
+
+O telefone vem só de `client.phone`.
+
+**Consumidor final.** Se o tipo for `FINAL_CONSUMER` ou o documento não for válido —no Brasil, CPF
+ou CNPJ de 11 ou 14 dígitos; nos demais países, entre 6 e 13 caracteres alfanuméricos—, o Fire
+trata o comprador como consumidor final e descarta o que veio do canal (`CONSUMIDOR`,
+`00000000000`, e-mails genéricos). Se a conta tiver dados de consumidor final configurados, o Fire
+usa esses.
+
+## Status do pedido
+
+O `transactionStatus` dos pagamentos (sem diferenciar maiúsculas) decide o status com que o pedido
+nasce e qual evento sai:
+
+| `transactionStatus` dos pagamentos | `status` | `payment_status` | Evento |
+|---|---|---|---|
+| Todos `APPROVED` | `COMPLETED` | `SUCCEEDED` | [`order.completed`](/pt/events/order-completed) |
+| Algum `REJECTED`, `FAILED` ou `CANCELLED` | `OPEN` | `FAILED` | [`order.opened`](/pt/events/order-opened) |
+| Outro (`PENDING`, `AUTHORIZED`…) | `OPEN` | `PENDING` | [`order.opened`](/pt/events/order-opened) |
+
+Só `APPROVED` aprova: um pagamento `AUTHORIZED` deixa o pedido aberto. Todo pedido novo dispara
+exatamente um dos dois eventos. Se o evento não puder ser enfileirado, o pedido é criado mesmo
+assim.
+
+## Duplicados
+
+A chave de duplicados é **`orderId` + `store.vendorId`**. Se você reenviar um pedido que já
+entrou, a resposta é `409` com `code: "DUPLICATE_ORDER"` e `data` traz `id`, `externalOrderId` e
+`status` do pedido existente. **Trate-o como "já ingerido", não como uma falha:** o pedido não é
+reescrito e os eventos não são emitidos de novo.
+
+O mesmo `orderId` com outro `store.vendorId` é outro pedido. Não há header `Idempotency-Key`.
+
+<Note>
+  As regras de validação do pedido rodam antes da verificação de duplicado. Se um pedido entrou
+  quando uma regra ainda não rejeitava e você o reenvia depois que ela for ativada, recebe o `400`
+  dessa regra em vez do `409`.
+</Note>
+
+## Numeração fiscal na injeção
+
+<Note>
+  **Desligada por padrão.** É ligada por vendor na configuração fiscal do Fire, quando os seus
+  caixas já leem o bloco `fiscal` abaixo. Até lá nada muda: você continua numerando com
+  [`POST /fiscal/numbering`](/pt/api-reference/fiscal-documents-v2) antes de injetar, e a resposta
+  traz `fiscal: null`.
+  **`POST /fiscal/numbering` está descontinuado e é desligado no fim de dezembro de 2026**: planeje a
+  mudança antes. Quando os seus caixas lerem `fiscal.action`, peça que a numeração na injeção seja
+  ligada para o seu vendor.
+</Note>
+
+Ligada, o Fire numera a venda **dentro desta mesma requisição**: você não chama
+`POST /fiscal/numbering` antes. A injeção pode então demorar até uns 5 s a mais (a espera pelo
+provedor): dê ao seu cliente HTTP um timeout folgado. Aqui só são numeradas as vendas que nascem pagas (`COMPLETED` /
+`SUCCEEDED`); um pedido que nasce `OPEN` é numerado quando é cobrado, em
+[Confirmar pagamento](/pt/api-reference/confirm-payment#numeração-fiscal-na-cobrança).
+
+O que vai para o provedor fiscal o Fire monta a partir do pedido que você injeta, do mesmo jeito que
+o seu caixa monta para `POST /fiscal/numbering`: o comprador sai de `client` (e `billingInformation`),
+os valores de `payments.totals` e o caixa de `device` — **`device.uid` é obrigatório** (sem ele: `FISCAL_DEVICE_MISSING`). O número é
+salvo com o pedido, então [`order.completed`](/pt/events/order-completed) já traz
+`fiscalRepresentation`.
+
+- **Consumidor final.** Se a conta tem a regra de consumidor final ligada e o comprador é um (ver
+  [Dados fiscais](#dados-fiscais)), o provedor recebe `govIdType: FINAL_CONSUMER` e o número
+  configurado (ou `00000000000`), na raiz de `client` e em `billingInformation`. Quando o comprador
+  veio com um documento que não passou na validação, os dados pessoais dele não viajam: o Fire
+  esvazia sobrenome, e-mail, telefone, endereço, `additionalInfo.fiscal` e a razão social de
+  faturamento, salvo os que a conta tiver configurados.
+- **Valores sem detalhamento.** Se `payments.totals` não traz `taxes`, o Fire monta uma única
+  entrada de IVA na alíquota do país, como o seu caixa: a base é o cobrado sem o IVA
+  (`total − taxValue`), também com desconto, e `subtotalWithoutTaxes` passa a ser essa base. Se o
+  IVA não corresponde a essa alíquota, a venda vai sem `taxes`: o Fire não inventa uma alíquota que
+  você não cobrou.
+
+A resposta traz um bloco `fiscal`. **Leia primeiro `fiscal.action`:**
+
+| `fiscal.action` | O que significa | O que o seu caixa faz |
+|---|---|---|
+| `CONTINUE` | O pedido foi criado. Com `requestStatus: GENERATED` está numerado; com qualquer outro status foi criado sem número | Segue com a venda |
+| `REFUND` | A numeração falhou e a política do vendor é devolver. **O pedido não foi criado**: a resposta é um `400` (ver [Erros](#erros)) | Devolve o dinheiro e informa a [venda perdida](/pt/api-reference/lost-sales#se-o-seu-vendor-numera-na-injeção) com `reason: "FISCAL_NUMBERING_FAILED"`. Não reenvia o pedido |
+
+`REFUND` só acontece se o vendor configurou essa política; a padrão é `CONTINUE`.
+`fiscal.failure.message` é o texto para mostrar ao operador de caixa. As mensagens que o Fire
+escreve vêm em espanhol; um erro de configuração traz a mensagem técnica. Decida por `failure.code`,
+não pelo texto:
+
+| `failure.code` | `requestStatus` | Quando |
+|---|---|---|
+| `FISCAL_DEVICE_MISSING` | `FAILED_FINAL` | O pedido não traz `device.uid`. O Fire não chama o provedor |
+| `FISCAL_CONFIGURATION_ERROR` | `FAILED_FINAL` | A configuração fiscal da loja ou do vendor está incompleta ou errada, ou um dado da venda não é válido para o país. Tentar de novo não resolve |
+| `FISCAL_NUMBERING_ERROR` | `FAILED_RETRYABLE` | Um erro passageiro do lado do Fire, por exemplo outra requisição numerando a mesma venda |
+| `PROVIDER_TIMEOUT` | `PENDING` | O provedor não respondeu a tempo. Pode ter numerado. Se respondeu `504`, vem como `FAILED_RETRYABLE` |
+| `PROVIDER_CONTRACT_VIOLATION` | `PENDING` | O provedor respondeu `2xx`, mas com algo que o Fire não consegue ler. Pode ter numerado |
+| `PROVIDER_UNREACHABLE` | `PENDING` | Não houve conexão com o provedor |
+| `PROVIDER_UNAVAILABLE` | `FAILED_RETRYABLE` | O provedor respondeu `5xx`, `408` ou `429`, ou o Fire parou de chamá-lo (ver abaixo) |
+| `PROVIDER_AUTH_FAILED` | `FAILED_FINAL` | O provedor respondeu `401` ou `403`: a credencial do vendor está errada ou foi revogada |
+| `FISCAL_COUNTRY_NOT_SUPPORTED` | `FAILED_FINAL` | O provedor respondeu `404`: não atende esse país |
+| `FISCAL_BUSINESS_RULE` | `FAILED_FINAL` | O provedor recusou o documento (`400` ou `422`), por exemplo pelas regras da autoridade tributária |
+| `FISCAL_IDEMPOTENCY_CONFLICT` | `FAILED_FINAL` | Este `orderId` já foi numerado com outro `orderCode` e não há pedido para devolver (ver Duplicados abaixo) |
+
+O `requestStatus` da tabela é o habitual: se o provedor diz se dá para tentar de novo, vale a
+resposta dele. **Decida por `fiscal.action`**: em todos os casos manda a política do vendor.
+
+**Se o provedor estiver fora do ar ou lento.** O Fire espera o provedor no máximo o tempo configurado
+para o vendor: 2,8 s por padrão, **nunca mais de 5 s**. Um provedor que não responde a tempo dá
+`requestStatus: PENDING` — pode ter numerado. Depois de 5 falhas de infraestrutura seguidas (sem
+resposta, `5xx`, `408` ou `429`), o Fire para de chamar o provedor desse vendor por 30 segundos e
+responde na hora com `FAILED_RETRYABLE` e `failure.code: PROVIDER_UNAVAILABLE`, para que um provedor
+fora do ar não segure cada venda. Depois uma única venda testa o provedor; se ele responder, a
+numeração volta. A contagem é feita por cada servidor do Fire, então numa queda o provedor pode
+receber mais de 5 chamadas e mais de uma venda de teste. Em todos os casos decide a política do vendor: com `CONTINUE`, o pedido é criado sem
+número.
+
+**Se você já numerou.** Um caixa que numerou com `POST /fiscal/numbering` e depois injeta com o mesmo
+`orderCode` não é numerado duas vezes: o Fire reaproveita esse documento e responde `CONTINUE`.
+
+**Duplicados.** A numeração fica atrelada ao `orderId`. O mesmo `orderId` com outro `orderCode` não é
+numerado de novo: se o pedido existe, você recebe o `409` de sempre; se não existe, é uma falha de
+numeração (`FISCAL_IDEMPOTENCY_CONFLICT`) que a política resolve.
+
+## Resposta
+
+<ResponseField name="success" type="boolean">`true` quando o pedido foi criado.</ResponseField>
+
+<ResponseField name="data" type="object">
+  <Expandable title="data">
+    <ResponseField name="id" type="string">ID do pedido no Fire.</ResponseField>
+    <ResponseField name="external_order_id" type="string">O `orderId` que você enviou.</ResponseField>
+    <ResponseField name="status" type="string">`COMPLETED` ou `OPEN`.</ResponseField>
+    <ResponseField name="payment_status" type="string">`SUCCEEDED`, `PENDING` ou `FAILED`.</ResponseField>
+    <ResponseField name="business_day_date" type="string">Dia de negócio aberto da loja, `YYYY-MM-DD`.</ResponseField>
+    <ResponseField name="created_at" type="string">Data de criação no Fire (ISO 8601).</ResponseField>
+    <ResponseField name="_adapter" type="string">Sempre `"xmart"`.</ResponseField>
+    <ResponseField name="fiscal" type="object | null">
+      O resultado da numeração quando o vendor numera na injeção; `null` nos demais casos. Ver
+      [Numeração fiscal na injeção](#numeração-fiscal-na-injeção).
+      <Expandable title="fiscal">
+        <ResponseField name="action" type="string">`CONTINUE` ou `REFUND`: o que o caixa faz.</ResponseField>
+        <ResponseField name="requestStatus" type="string">`GENERATED` (numerou), `PENDING` (o provedor não respondeu: pode ter numerado), `FAILED_RETRYABLE` ou `FAILED_FINAL`.</ResponseField>
+        <ResponseField name="failure" type="object | null">`code` e `message` (o texto para o operador de caixa). `null` quando numerou.</ResponseField>
+      </Expandable>
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+As chaves do `201` vão em snake_case; o `data` do `409` de duplicado, em camelCase.
+
+## Erros
+
+Todo erro traz `success: false`, `error` (a categoria) e `message`; alguns trazem `code`, `data` ou
+`details`. Este endpoint **não responde `422`**: as rejeições de negócio são `400`
+`BUSINESS_ERROR`.
+
+| HTTP | `error` / `code` | Quando |
+|---|---|---|
+| `400` | `VALIDATION_ERROR` | Falta `orderCode` ou ele vem vazio; também com corpo vazio ou JSON inválido. `message`: `orderCode is required and must be a non-empty string` |
+| `400` | `VALIDATION_ERROR` | O corpo não tem o formato. `details` lista cada problema com o seu `path` |
+| `401` | `UNAUTHORIZED` | Falta a API key, ela não começa com `pk_live_`, ou está vencida ou revogada |
+| `403` | `FORBIDDEN` | API key sem escopo `orders:write`, ou não associada a uma conta |
+| `404` | `NOT_FOUND` | Não há loja com esse `store.code` + `store.vendorId`. `message`: `Store not found with ID <code>` |
+| `400` | `BUSINESS_ERROR` | Loja inativa ou não publicada. `message`: `Store <code> is not active or not published. …` |
+| `400` | `BUSINESS_ERROR` | Dia de negócio fechado. `message`: `Store <code> business day is not open. …` |
+| `400` | `BUSINESS_ERROR` + `details.code: ORDER_INVARIANT_VIOLATION` | O pedido não cumpre uma regra de validação ativada para o seu vendor. Ver abaixo |
+| `409` | `CONFLICT` / `DUPLICATE_ORDER` | O pedido já existia para esse vendor. Ver [Duplicados](#duplicados) |
+| `400` | `DOMAIN_ERROR` ou `BUSINESS_ERROR` com `message` que começa com `Failed to` | Falha interna do Fire, não do seu pedido |
+| `503` | `SERVICE_UNAVAILABLE` | Não foi possível verificar a API key naquele momento |
+| `500` | `INTERNAL_SERVER_ERROR` | Erro inesperado |
+| `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | Só com numeração na injeção: a numeração falhou e a política do vendor é `REFUND`. `details.fiscal` traz o bloco. O pedido não foi criado |
+
+### Rejeição por regras de validação
+
+Cada vendor pode ativar, por canal, regras que revisam o pedido antes de guardá-lo. Um pedido que
+passa na validação do formato pode ainda assim ser rejeitado aqui. A rejeição não acrescenta
+chaves na raiz: tudo o que é novo vai em `details`.
+
+| `details.violations[].category` | O que aconteceu |
+|---|---|
+| `TAX_MISSING` | Um produto ou modificador com preço não traz impostos |
+| `TAX_MALFORMED` | Impostos incompletos (sem `name`, `rate`, `amount` ou `base`), que não somam o total de impostos, ou o mesmo imposto escrito de duas formas |
+| `ORDER_NOT_BALANCED` | Os produtos não somam o total do pedido |
+| `PRODUCT_NOT_MAPPED` | Um produto sem `additionalInfo.externalCode` |
+| `CASH_CHANGE_INVALID` | Um pagamento em dinheiro com troco incoerente |
+| `PRODUCT_TYPE_MISMATCH` | Um produto ou modificador enviado com um `type` diferente do menu sincronizado, ou sem `type`. Com a regra ativada, um sem `type` é sempre rejeitado, esteja ou não no catálogo. `expected` é o tipo do menu, ou `null` se você não enviou `type` e o tipo resultante é `PRODUCT` (menu `PRODUCT` ou produto fora do catálogo); `received`, o que você enviou, ou `""` se não enviou nenhum |
+
+Cada violação traz `invariant`, `category` (estável, para automatizar), `path` (o caminho dentro do
+corpo que você enviou, como `order.products[0]`), `expected` e `received` (decimais nas regras de valores; nomes de tipo em `PRODUCT_TYPE_MISMATCH`, onde `expected` pode ser `null`), e `message`.
+Em `ORDER_NOT_BALANCED`, `lines` diz quanto soma cada produto.
+
+<Note>
+  Passar na validação do formato não garante que o pedido seja aceito. O exemplo desta página não
+  traz `taxes[]` por produto. No Brasil isso é o esperado: o Fire adiciona os impostos antes de
+  validar, então a regra de impostos não o rejeita (veja
+  [Impostos no Brasil](#impostos-no-brasil)). Fora do Brasil, com a regra de impostos ativada para
+  o seu vendor, seria rejeitado com `TAX_MISSING`.
+</Note>
+
+```json
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Order rejected — 1 problem. [I6] order.products: the products add up to 73.70 but the order total is 75.70 (difference 2.00). A product, an option or a price is missing.",
+  "details": {
+    "code": "ORDER_INVARIANT_VIOLATION",
+    "orderCode": "AGG-KEETA-K066-…",
+    "externalOrderId": "…",
+    "violations": [
+      { "invariant": "I6", "category": "ORDER_NOT_BALANCED", "path": "order.products", "expected": "75.70", "received": "73.70",
+        "message": "…", "lines": [{ "path": "order.products[0]", "externalCode": "30033", "name": "…", "total": "73.70" }] }
+    ]
+  }
+}
+```
+
+### Recusa pela numeração fiscal
+
+Só com [numeração na injeção](#numeração-fiscal-na-injeção) e a política `REFUND`. O mesmo envelope
+das regras de validação: tudo vai em `details`.
+
+```json
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Could not number the sale",
+  "details": {
+    "code": "FISCAL_NUMBERING_FAILED",
+    "orderCode": "…",
+    "externalOrderId": "…",
+    "fiscal": {
+      "action": "REFUND",
+      "requestStatus": "FAILED_RETRYABLE",
+      "failure": { "code": "PROVIDER_UNAVAILABLE", "message": "…" }
+    }
+  }
+}
+```
+
+### Quando tentar de novo
+
+| Resposta | O que fazer |
+|---|---|
+| `201` | Nada. |
+| `409` `DUPLICATE_ORDER` | **Não tentar de novo**: o pedido já está lá. Usar `data.id`. |
+| `400` com `details.code: FISCAL_NUMBERING_FAILED` | **Não reenviar**: devolver o dinheiro e informar a [venda perdida](/pt/api-reference/lost-sales#se-o-seu-vendor-numera-na-injeção) com `reason: "FISCAL_NUMBERING_FAILED"` e `details.fiscal.failure` em `detail`. |
+| `400` `VALIDATION_ERROR`, `400` com `ORDER_INVARIANT_VIOLATION`, `401`, `403`, `404` | Corrigir e reenviar com o mesmo `orderId`. Uma nova tentativa idêntica falha igual. |
+| `400` `BUSINESS_ERROR` por loja inativa ou dia fechado | Tentar de novo quando o estado mudar. Depois de abrir o dia, a loja pode levar até 30 segundos para aceitar pedidos. |
+| `400` com `message` que começa com `Failed to`, `503`, `500` | Tentar de novo com backoff. É seguro: se o pedido já tinha entrado, a resposta é `409`. |
+
+<Info>
+  Toda requisição autenticada fica registrada no Fire com o seu corpo e o seu resultado, inclusive
+  as rejeitadas.
+</Info>
+
+## Relacionado
+
+<CardGroup cols={2}>
+  <Card title="Cancelar pedido (parceiros)" icon="ban" href="/pt/api-reference/cancel-order-partners">
+    Cancela um pedido injetado pelo seu `orderId`.
+  </Card>
+  <Card title="Elegibilidade de cancelamento" icon="circle-question" href="/pt/api-reference/cancellation-eligibility">
+    Pergunte se o pedido pode ser cancelado antes de tentar.
+  </Card>
+  <Card title="Motivos de cancelamento" icon="list" href="/pt/api-reference/cancellation-reasons">
+    Os motivos a oferecer ao cancelar.
+  </Card>
+  <Card title="Criar pedido (v1)" icon="plus" href="/pt/api-reference/create-order">
+    O mesmo corpo e o mesmo núcleo, fora do adapter do X-MART.
+  </Card>
+  <Card title="Configuração de formas de pagamento (v2)" icon="credit-card" href="/pt/api-reference/payment-methods-config-v2">
+    Qual `method` e qual `processor` enviar em cada pagamento.
+  </Card>
+</CardGroup>
+
+<RequestExample>
+```bash cURL
+curl -X POST https://app.fire.rest/api/v1/adapters/xmart/stores/orders \
+  -H "x-api-key: $FIRE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "orderId": "7805610b-97cf-461f-a2d6-d86f63a80833",
+    "orderCode": "OC-br-001-1778030579028-fb449125",
+    "accountId": 100,
+    "account": "KFC Brasil",
+    "createdAt": "2026-04-17T15:41:55.000Z",
+    "selectedShippingMethod": "pickup",
+    "client": {
+      "uid": "N6TUwtuXFDOPtaq0rbY1njCXsPH2",
+      "name": "CONSUMIDOR",
+      "lastName": "FINAL",
+      "phone": "2222222",
+      "govIdType": "FINAL_CONSUMER",
+      "govIdNumber": "00000000000"
+    },
+    "store": {
+      "id": "a4019cad-bbac-4269-9f8d-f29654e92c45",
+      "code": "BR-SP-001",
+      "vendorId": "100.2.1",
+      "name": "KFC EXP SHOPPING VILA OLÍMPIA V3"
+    },
+    "channel": { "uid": "c784d4ba-23c7-4929-b2f0-1a1960d9cdc2", "code": "KIOSK", "metadata": {} },
+    "service": { "uid": "726c4892-48b9-45da-b066-2a8e83d2cb78", "code": "DINE_IN", "metadata": {} },
+    "device": { "uid": "38e17b63dead6d59", "name": "KIOSK", "platform": "android", "metadata": { "ip": "10.32.43.194" } },
+    "operator": { "uid": "16ca9b25-fba0-4705-bfb4-ef1f1968", "name": "Operador 1", "session": { "uid": "sess-ef1f1968" } },
+    "additionalInfo": {
+      "orderCode": "21K",
+      "kiosk": { "ip": "10.32.43.194", "buzzer_name": "Andréa", "invoice_email": "", "invoice_print": true }
+    },
+    "order": {
+      "products": [
+        {
+          "productId": "39d1bd7fcd45c52f0c824364c2c0cfc402bd72b046cfaaec276a0131908dbf20",
+          "product": "Crunch Salad + Batata Pequena + Refri",
+          "quantity": 1,
+          "price": {
+            "unitPrice": { "currencyCode": "BRL", "total": 22.9, "taxesPercentage": 0, "taxValue": 0 },
+            "totalPrice": { "currencyCode": "BRL", "total": 22.9, "taxesPercentage": 0, "taxValue": 0 }
+          },
+          "modifierGroups": []
+        }
+      ]
+    },
+    "payments": {
+      "totals": [
+        { "currencyCode": "BRL", "total": 22.9 }
+      ],
+      "paymentMethods": [
+        {
+          "method": "DIGITAL",
+          "processor": "PIX",
+          "currencyCode": "BRL",
+          "transactionStatus": "APPROVED",
+          "totalBill": 22.9,
+          "changeAmount": 0,
+          "transactionId": "BR-K082-94-1776440456"
+        }
+      ]
+    }
+  }'
+```
+</RequestExample>
+
+<ResponseExample>
+```json 201
+{
+  "success": true,
+  "data": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "external_order_id": "7805610b-97cf-461f-a2d6-d86f63a80833",
+    "status": "COMPLETED",
+    "payment_status": "SUCCEEDED",
+    "business_day_date": "2026-04-17",
+    "created_at": "2026-04-17T15:41:56.120Z",
+    "fiscal": null,
+    "_adapter": "xmart"
+  }
+}
+```
+
+```json 400
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Store BR-SP-001 business day is not open. Current BD date: 2026-04-16 (closed)"
+}
+```
+
+```json 404
+{
+  "success": false,
+  "error": "NOT_FOUND",
+  "message": "Store not found with ID BR-SP-001"
+}
+```
+
+```json 409
+{
+  "success": false,
+  "error": "CONFLICT",
+  "code": "DUPLICATE_ORDER",
+  "message": "Order with external id 7805610b-97cf-461f-a2d6-d86f63a80833 already exists for this vendor.",
+  "data": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "externalOrderId": "7805610b-97cf-461f-a2d6-d86f63a80833",
+    "status": "COMPLETED"
+  }
+}
+```
+</ResponseExample>

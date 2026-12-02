@@ -48,8 +48,8 @@ nada a comparar.
 </Note>
 
 <Warning>
-  **Essa chave não trafega até o provedor.** A chamada que sai em direção a ele leva apenas
-  `x-api-key` e `Content-Type`. Se você implementar a deduplicação do lado do provedor, faça por
+  **Essa chave não trafega até o provedor.** A chamada que sai em direção a ele leva
+  `x-api-key`, `Content-Type` e os headers adicionais que a conta configurar. Se você implementar a deduplicação do lado do provedor, faça por
   `orderCode`.
 </Warning>
 
@@ -110,9 +110,14 @@ muda o contrato: a única coisa que varia entre países —e entre provedores—
 </Warning>
 
 **Síncrono.** Esta chamada está no caminho crítico da venda: o caixa está esperando os números
-para imprimir. Orçamento de latência alvo: **menos de 3 segundos**. O FIRE espera o que a conta
-configurar para o vendor —entre 1 e 8 segundos, 2,8 por padrão— e, se até lá não houver resposta,
-deixa a numeração pendente.
+para imprimir. Orçamento de latência alvo: **menos de 3 segundos**.
+
+**Quanto esperamos.** O Fire espera no máximo o timeout configurado para o vendor: 2,8 s por padrão,
+entre 1 e 5 s, **nunca mais de 5 s**. Sem resposta nesse tempo é `PENDING` para nós (você pode ter
+numerado). Depois de 5 falhas de infraestrutura seguidas —sem resposta, `5xx`, `408` ou `429`— o Fire
+para de chamar você para esse vendor por 30 segundos, e depois manda uma única venda de teste; uma
+resposta basta para voltar. A contagem é feita por cada servidor do Fire: numa queda você pode receber
+mais de 5 chamadas e mais de uma venda de teste. Recusas de negócio e erros de configuração não contam.
 
 ### 2.2 Healthcheck
 
@@ -368,7 +373,9 @@ Há dois blocos chave-valor, em níveis distintos e com propósitos distintos:
 - **`metadata`** (raiz) — atributos da **venda**, variáveis: os que mudam a cada transação e que
   algum regime exige declarar.
 
-Ambos são **opacos**: o FIRE não os interpreta nem os valida.
+Ambos são **opacos**: o FIRE não os interpreta. O da loja chega como foi cadastrado no backoffice. O
+da venda pode não vir: quais chaves viajam depende do país e do ponto de venda, então combine-as com
+a conta antes de exigi-las.
 
 #### Assim se carrega o da loja
 
@@ -489,6 +496,13 @@ data com hora e o documento do adquirente.
 
 #### `totals` — o que foi cobrado
 
+<Note>
+  **Quando a venda não traz detalhamento.** Com a numeração na injeção, se o pedido não traz
+  `taxes`, o Fire envia uma única entrada `IVA` na alíquota do país: a base é o cobrado sem o IVA
+  (`total − taxValue`), também com desconto, e `subtotalWithoutTaxes` é essa mesma base, então
+  base + IVA = total. Se o IVA não corresponde a essa alíquota, `taxes` não vem.
+</Note>
+
 <Tabs>
   <Tab title="Equador (EC)">
     Moeda **`USD`**. Hoje, um único imposto: **`IVA` a 15%**.
@@ -540,8 +554,8 @@ Chega **inteiro, tal como o ponto de venda o montou**. Não é um subconjunto fi
 dados que não servem a nenhum órgão.
 
 <Note>
-  **`govIdType` sai de um catálogo fechado.** Estes são todos os valores que o FIRE emite, e não
-  vão chegar outros:
+  **`govIdType` sai do catálogo de documentos do FIRE.** Estes são os valores do Equador, da
+  Colômbia e do Chile; nos outros países chega o código do catálogo daquele país:
 
   | Valor | O que é | Onde se aplica |
   |---|---|---|
@@ -550,6 +564,9 @@ dados que não servem a nenhum órgão.
   | `RUC` | Registro Único de Contribuyentes | Equador |
   | `CC` | cédula de cidadania | Colômbia |
   | `NIT` | Número de Identificación Tributaria | Colômbia |
+  | `RUT` | Rol Único Tributario | Chile |
+  | `CE` | cédula de estrangeiro | Colômbia |
+  | `PASSPORT` | passaporte | Equador, Colômbia |
 
   Traduzi-los para o código que o seu órgão exige é parte da sua implementação, assim como o resto
   da tradução para a língua do regime.
@@ -562,6 +579,15 @@ dados que não servem a nenhum órgão.
 
   **`govIdType` e `govIdNumber` aparecem duas vezes**: na raiz e em `billingInformation`. Quando
   divergem, **vale o de faturamento** — é o documento que o cliente pediu para a sua nota.
+</Note>
+
+<Note>
+  **Consumidor final com a regra da conta.** Se a conta tem a regra de consumidor final ligada e a
+  venda é de um, `govIdType` chega em `FINAL_CONSUMER` e `govIdNumber` com o número configurado (ou
+  `00000000000`), **na raiz e em `billingInformation`**, mesmo que o caixa tenha enviado um `CC` ou
+  uma `CI` que não passou na validação (por exemplo, uma cédula de 5 dígitos). Nesse caso os dados
+  pessoais também não chegam: sobrenome, e-mail, telefone, endereço, `additionalInfo.fiscal` e
+  `billingInformation.businessName` vêm vazios, salvo os que a conta tiver configurados.
 </Note>
 
 <Tabs>
@@ -886,6 +912,10 @@ tipos ou outras exigências.
 | Brasil (SEFAZ) | `protocolo` | texto | | Chega com a autorização: seria obrigatório no Callback, não na Numeração |
 | Argentina (ARCA) | `cae` | texto | 14 | |
 | Argentina (ARCA) | `puntoVenta` | número | | |
+| Chile (SII) | `folio` | número | | |
+| Chile (SII) | `tipoDte` | número | | `39` boleta, `33` factura |
+| Chile (SII) | `ted` | texto | | O selo eletrônico |
+| Chile (SII) | `trackId` | texto | | Chega depois do envio ao órgão: é usado no callback |
 
 Uma resposta que cumpre uma lista da Argentina como a de cima:
 
@@ -903,6 +933,18 @@ Uma resposta que cumpre uma lista da Argentina como a de cima:
 
 `cae` e `puntoVenta` são validados contra a lista. `fechaVtoCae`, `numeroComprobante` e
 `tipoComprobante` não estão nela: são aceitos e guardados como vieram, números incluídos.
+
+E uma do Chile. O selo vai também em `graphic.ted`, que é o que se imprime:
+
+```json
+"documentNumber": "12345",
+"document": {
+  "folio": 12345,
+  "tipoDte": 39,
+  "ted": "<TED version=\"1.0\">…</TED>"
+},
+"graphic": { "ted": "<TED version=\"1.0\">…</TED>" }
+```
 
 #### Por que chave-valor e não um modelo comum
 

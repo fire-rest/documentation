@@ -148,17 +148,37 @@ se rechaza con `400` `VALIDATION_ERROR`. Las órdenes de agregadores no los usan
   Pagos de la orden.
   <Expandable title="payment_methods[]">
     <ParamField body="uid" type="string" required>UID del medio de pago.</ParamField>
-    <ParamField body="method" type="string" required>Medio de pago (p. ej. `CASH`, `CREDIT`, `DEBIT`).</ParamField>
+    <ParamField body="method" type="string" required>Medio de pago: el código del método de la cuenta, en mayúscula (`CASH`, `CREDIT`, `DEBIT`, `DIGITAL`, `IFOOD`…). Los métodos y sus procesadores están en [Configuración de métodos de pago (v2)](/es/api-reference/payment-methods-config-v2).</ParamField>
     <ParamField body="currency_code" type="string" required>Moneda.</ParamField>
     <ParamField body="total" type="string" required>Monto pagado, como texto.</ParamField>
     <ParamField body="details" type="object">
-      Detalle de la transacción: `processor`, `transaction_status` (`APPROVED`, `PENDING`),
+      Detalle de la transacción. `processor` es quién procesó el cobro (`PIX`, el agregador) y viaja tal cual en los eventos; si falta, Fire usa `method`. Un PIX va como `method: "DIGITAL"` + `details.processor: "PIX"`. El resto: `transaction_status` (`APPROVED`, `PENDING`),
       `transaction_type`, `transaction_id`, `tid`, `authorization_code`, `total_bill`,
       `customer_cash_amount`, `change_amount`, `card`, `acquirer`, `transaction_date`. Un pago
       `PENDING` deja la orden abierta, pendiente de cobro.
     </ParamField>
-    <ParamField body="metadata" type="object">Datos del autorizador del pago.</ParamField>
+    <ParamField body="metadata" type="object">Datos del autorizador del pago. En un pago en efectivo en divisa con impuesto sobre el pago (IGTF), también `tendered_currency`, `tendered_amount`, `exchange_rate`, `exchange_rate_date` y `payment_tax` (`code`, `rate`, `base`, `amount`); en los eventos salen en camelCase.</ParamField>
   </Expandable>
+</ParamField>
+
+<ParamField body="extra_charges" type="object[]">
+  Cargos que se cobran **encima** del total de la orden, como el impuesto sobre el pago (IGTF en
+  Venezuela). No suman a `total` de las líneas; los pagos sí los cubren. Hasta 10 por orden. Ver
+  [Cargos extra](/es/events/order-completed#cargos-extra) para cómo salen en los eventos.
+  <Expandable title="extra_charges[]">
+    <ParamField body="type" type="string">
+      `SERVICE_FEE`, `TIP`, `PAYMENT_TAX` u `OTHER`. Un valor fuera de la lista se rechaza con `400`
+      `VALIDATION_ERROR`. Si no lo mandas, Fire clasifica el cargo por su `description` con la
+      configuración de cargos del canal; si no hay regla, sale `OTHER`.
+    </ParamField>
+    <ParamField body="code" type="string">Código del cargo, p. ej. `IGTF`. Si lo mandas, gana sobre el de la configuración del canal.</ParamField>
+    <ParamField body="rate" type="number | string">Tasa como fracción: `0.03` o `"0.03"` (3 %). En los eventos sale como texto.</ParamField>
+    <ParamField body="description" type="string">Texto para mostrar, p. ej. `IGTF 3%`.</ParamField>
+    <ParamField body="currency_code" type="string">Moneda del cargo. Tiene que ser la de la orden; si falta, se usa la de la orden.</ParamField>
+    <ParamField body="total" type="string" required>Monto en decimales, como texto: `"0.30"`.</ParamField>
+  </Expandable>
+  Si hay cargos `PAYMENT_TAX` y los pagos declaran `metadata.payment_tax`, los dos montos tienen que
+  coincidir al centavo; si no, `400` `VALIDATION_ERROR`.
 </ParamField>
 
 ## Cuerpo — agregadores
@@ -178,6 +198,11 @@ como orden de agregador por `channel.uid` y la registra cerrada y pagada.
     <ResponseField name="payment_status" type="string">`SUCCEEDED` o `PENDING`.</ResponseField>
     <ResponseField name="business_day_date" type="string">Día de negocio de la tienda, `YYYY-MM-DD`.</ResponseField>
     <ResponseField name="created_at" type="string">Fecha de creación en Fire (ISO 8601).</ResponseField>
+    <ResponseField name="fiscal" type="object | null">
+      El resultado de la numeración cuando el vendor numera en la inyección; `null` en los demás
+      casos. El mismo bloque que en [Inyectar orden](/es/api-reference/inject-order-partners#numeración-fiscal-en-la-inyección):
+      `action` (`CONTINUE` o `REFUND`), `requestStatus` y `failure`.
+    </ResponseField>
   </Expandable>
 </ResponseField>
 
@@ -186,11 +211,12 @@ como orden de agregador por `channel.uid` y la registra cerrada y pagada.
 | HTTP | `error` / `code` | Cuándo |
 |---|---|---|
 | `400` | `VALIDATION_ERROR` | Falta el código de la orden, el cuerpo no se puede leer (caja y kiosco: `details[]` detalla cada problema; agregadores: el mensaje dice qué falta), los headers de cliente faltan o vienen los dos, o el canal no está habilitado para tu vendor |
-| `400` | `BUSINESS_ERROR` | Tienda inactiva, día de negocio cerrado, o la orden no cumple una regla de validación activada para tu vendor (`ORDER_INVARIANT_VIOLATION`) |
+| `400` | `BUSINESS_ERROR` | Tienda inactiva, día de negocio cerrado, o la orden no cumple una regla de validación activada para tu vendor (`ORDER_INVARIANT_VIOLATION`, incluido [`PRODUCT_TYPE_MISMATCH`](/es/api-reference/inject-order-partners#rechazo-por-reglas-de-validación)) |
 | `404` | `NOT_FOUND` | La tienda no existe |
 | `401` | `UNAUTHORIZED` | API key inválida, vencida o revocada |
 | `403` | `FORBIDDEN` | API key sin scope `orders:write` o no asociada a un vendor |
 | `409` | `CONFLICT` / `DUPLICATE_ORDER` | La orden ya existía para tu vendor. `data` trae `id`, `externalOrderId` y `status` de la existente |
+| `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | Solo con [numeración en la inyección](/es/api-reference/inject-order-partners#numeración-fiscal-en-la-inyección) y la política `REFUND`: la orden no se creó |
 
 <Info>
   Toda petición queda registrada en Fire con su cuerpo y el motivo del rechazo, también las

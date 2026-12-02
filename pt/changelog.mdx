@@ -26,6 +26,249 @@ description: O que muda no Fire — integrações, telas do produto, guias e man
   <a href="https://buttondown.com/fire-docs" target="_blank" rel="noopener" style={{display: 'inline-block', marginTop: '0.875rem', padding: '0.5rem 1.25rem', borderRadius: '0.5rem', background: '#E6293D', color: '#fff', fontSize: '0.875rem', fontWeight: 600, textDecoration: 'none'}}>Assinar</a>
 </div>
 
+## 26 de novembro de 2026 — Cobranças extras: tipo, código e taxa nos eventos de pedido
+
+**Para:** Integrações
+
+Cada cobrança extra dos eventos de pedido ([`order.opened`](/pt/events/order-opened), [`order.completed`](/pt/events/order-completed#cobranças-extras), [`order.cancelled`](/pt/events/order-cancelled), [`order.invoiced`](/pt/events/order-invoiced) e [`order.reversed`](/pt/events/order-reversed)) agora diz o que é, sem que você precise ler `description`.
+
+- **`type`, `code` e `rate`** — em cada cobrança de `payments.extraCharges[]` e de `payments.totals[0].extraCharges[]`. `type` vem sempre: `SERVICE_FEE` (taxa de serviço), `TIP` (gorjeta), `PAYMENT_TAX` (imposto sobre o pagamento, como o IGTF) ou `OTHER`. `code` é um código estável (`IGTF`, `IFOOD_SERVICE_FEE`) ou `null`. `rate` é texto decimal como `taxes[].rate` (`"0.03"` = 3 %) ou `null`. Os valores não mudam.
+- **De onde vem** — se quem injeta o pedido envia um `type` da lista, ele é respeitado. Se não, a Fire o classifica com as cobranças configuradas para o canal na sua conta (Backoffice: **Configurações › Canais › Cobranças**). Sem regra, `OTHER` com `code` e `rate` em `null`. Decida por `type` e `code`, não por `description`. Veja [Cobranças extras](/pt/events/order-completed#cobranças-extras).
+- **[IGTF na Venezuela](/pt/events/order-completed#igtf-na-venezuela)** — a cobrança sai com `type: "PAYMENT_TAX"`, `code: "IGTF"` e `rate: "0.03"`, e o pagamento em dinheiro em moeda estrangeira traz em `metadata` `tenderedCurrency`, `tenderedAmount`, `exchangeRate`, `exchangeRateDate` e `paymentTax`.
+- **[Injetar pedido (partners)](/pt/api-reference/inject-order-partners)** — cada cobrança de `payments.extraCharges[]` pode trazer `type`, `code` e `rate`. Um `type` fora da lista não é rejeitado: é ignorado e a cobrança é classificada com a configuração do canal.
+
+Retrocompatível: são chaves novas em cada cobrança; se o seu consumidor valida os eventos de forma estrita, ele precisa aceitar chaves que não conhece. A exceção é o IGTF, que ainda não está em produção: se você já o recebia em testes, `rate` passa de número para texto e as chaves da `metadata` do pagamento passam de snake_case para camelCase.
+
+Atualizado em **EN / ES / PT**.
+
+## 26 de novembro de 2026 — Taxas de câmbio: referência da API
+
+**Para:** Integrações
+
+- **[Taxas de câmbio](/pt/api-reference/exchange-rates)** — página nova. `GET /api/v2/exchange-rates` devolve a taxa oficial do dia dos pares que a sua conta tem habilitados, fixa para o dia inteiro e a mesma para todos os canais. Com `currencies=VES,EUR,COP` você pede só as moedas que usa. Autenticação: API key ligada a uma conta, com o scope `exchange-rates:read`.
+- Se o banco central não publicar ou não puder ser lido, a Fire pode carregar a taxa manualmente. Ela chega como qualquer outra, com `source` = `Tasa manual (<origem> → <destino>)`.
+
+## 25 de novembro de 2026 — Correção do fechamento de caixa: evento novo e API
+
+**Para:** Integrações · POS · Backoffice
+
+Um fechamento de caixa agora pode ser corrigido: pelo operador no POS com um código do gerente, ou por um usuário no Backoffice, também com o dia já fechado. Cada correção chega a você como evento novo, e [Fechamento do dia](/pt/api-reference/business-day-close) mostra o turno corrigido.
+
+- **Breaking** — **[Fechamento do dia](/pt/api-reference/business-day-close) devolve só o que ficou guardado ao fechar o dia.** Os turnos reportados **depois** do fechamento do dia não aparecem mais em `shifts[]` nem nas contagens de `summary`, e quem os reportou continua em `unreconciledOperators`. Os dias fechados antes de se guardar o detalhe por turno podem devolver `shifts: []` até serem completados. Se você os lia ali, receba-os por [`store.register_closed`](/pt/events/store-register-closed) com `postClose: true`.
+- **[`store.register_close_corrected`](/pt/events/store-register-close-corrected)** — evento novo. Sai toda vez que o valor contado de um fechamento é corrigido. Traz a conferência vigente completa, no mesmo formato de `store.register_closed`, mais `correction` (`id`, `sequence`, `correctedAt`, `reason`, `correctedBy`, `authorization`, `afterDayClose`, `previous`). Chave de idempotência: `data.correction.id`; ordene por `correction.sequence` dentro do mesmo `registerSessionId`.
+- **[`store.register_closed`](/pt/events/store-register-closed)** — novo `closeAuthorization`: o código do gerente com que o operador entrou para fechar. `cash.authorization` agora traz também `tokenId` e `type` (`one_time` / `static`). O código nunca viaja.
+- **[Fechamento do dia](/pt/api-reference/business-day-close)** — cada turno ganha `corrections[]` e `closeAuthorization`. `declaredCash`, `discrepancy` e as contagens do dia já são os corrigidos, também quando a correção foi feita com o dia fechado.
+- **[Fechamento e correção de caixa](/pt/events/register-close-and-correction)** — página nova com o ciclo completo.
+
+| Evento | Versão |
+|---|---|
+| [`store.register_close_corrected`](/pt/events/store-register-close-corrected) | **v1** (evento novo, primeira versão) |
+| [`store.register_closed`](/pt/events/store-register-closed) | v1 → **v1.1** |
+
+Os campos novos dos eventos são retrocompatíveis. A mudança de [Fechamento do dia](/pt/api-reference/business-day-close) sobre os turnos atrasados não é.
+
+Atualizado em **EN / ES / PT**.
+
+## 20 de novembro de 2026 — `store.register_closed` e troco fora do caixa
+
+**Para:** Integrações · Backoffice
+
+Um evento novo avisa cada fechamento de caixa com sua conferência completa, e as APIs de caixa agora levam em conta o troco dado por meios de pagamento configurados para dar troco (por exemplo, Pago Móvil) em vez de cédulas da gaveta.
+
+- **[`store.register_closed`](/pt/events/store-register-closed)** — evento novo. Sai ao fechar um caixa pelo POS (`closedBy.type: "cashier"`) ou pelo Backoffice (`"admin"`); os fechamentos forçados ao revogar ou apagar um terminal não o emitem. `data.cash` traz a conferência do turno com os mesmos nomes que `cash.shifts[]` de [Fechamento do dia](/pt/api-reference/business-day-close), em decimais de `cash.currency`. `data.registerSessionId` é a chave de idempotência e é igual a `shifts[].sessionExternalId`. `data.businessDayDate` é o dia em que o caixa foi aberto, que pode já estar fechado (`postClose: true`).
+- **`changeOutsideDrawer`** — o troco dado por um meio de pagamento fora do caixa. Quais processadores contam é configurado por processador no catálogo de meios de pagamento com a caixa de seleção **"Serve para dar troco"**. Esse dinheiro fica na gaveta, então é somado ao esperado: `systemCash` = fundo + vendas em dinheiro + troco fora do caixa − sangrias.
+- **[Fechamento do dia](/pt/api-reference/business-day-close)** — novos `shifts[].changeOutsideDrawer` e, no nível do dia, `payments.byMethod[CASH].cash.changeOutsideDrawer`. **`cash.changeGiven` agora é só o troco em dinheiro**; o resto está em `changeOutsideDrawer`.
+- **[Conciliações de caixa (v2)](/pt/api-reference/cash-reconciliations-v2)** — novo campo opcional de entrada `changeOutsideDrawer`, somado a `systemCash`.
+
+| Evento | Versão |
+|---|---|
+| [`store.register_closed`](/pt/events/store-register-closed) | **v1** (evento novo, primeira versão) |
+
+Retrocompatível: os campos novos são acréscimos, e vêm em `null` (ou não vêm) nas contas que não dão troco fora do caixa.
+
+Atualizado em **EN / ES / PT**.
+
+## 18 de novembro de 2026 — Pedidos: referência da API corrigida
+
+**Para:** Integrações
+
+A API não mudou: a documentação de [Obter pedido](/pt/api-reference/get-order), [Listar pedidos](/pt/api-reference/list-orders) e [Listar pedidos da loja](/pt/api-reference/list-store-orders) foi corrigida para coincidir com o que a API responde. Se você concilia pedidos, revise estes pontos:
+
+- As respostas chegam no envelope `{ "success": true, "data": … }`. Os exemplos não mostravam isso.
+- Em `fiscal.metadata`, o tipo de documento é `documentType` (`SALE_INVOICE` / `CREDIT_NOTE`) e as datas são `issuedAt` e `authorizedAt`. A documentação dizia `docType` e `emittedAt`, que só vêm em pedidos faturados antes de setembro de 2026.
+- `paymentMethods[].total` vem em unidades, não ×10000. Nova tabela em [Escalas dos valores](/pt/api-reference/list-orders#escalas-dos-valores).
+- `fiscal.history` tem uma entrada por estado, não uma por evento: um estado que se repete substitui sua entrada.
+- Obter pedido também aceita o `order_code`. Se ele coincidir com mais de um pedido, responde `409` com `code: "AMBIGUOUS_ORDER_REFERENCE"`.
+
+## 17 de novembro de 2026 — Eventos de pedido: `descriptions` sempre presente
+
+**Para:** Integrações
+
+Em produção desde 17 de novembro de 2026. Antes dessa data funcionava como na entrada de 13 de novembro.
+
+- Nos eventos de pedido ([`order.opened`](/pt/events/order-opened), [`order.completed`](/pt/events/order-completed#data-orderlines), [`order.cancelled`](/pt/events/order-cancelled), [`order.invoiced`](/pt/events/order-invoiced) e [`order.reversed`](/pt/events/order-reversed)), **cada linha e cada modificador trazem sempre `descriptions`**. O que não tem texto chega como `null`: `{ "marketing": null, "ops": null }` se o produto não está no catálogo, não tem descrições ou, em casos pontuais, não puderam ser lidas. Antes a chave não vinha nesses casos.
+- Com uma só descrição, a outra continua chegando como `null`, como hoje.
+- [Obter pedido](/pt/api-reference/get-order) e [Listar pedidos](/pt/api-reference/list-orders) não mudam: ali `descriptions` pode continuar sem vir.
+
+Se o seu receptor já tratava a chave como opcional, não precisa mudar nada.
+
+Atualizado em **EN / ES / PT**.
+
+## 16 de novembro de 2026 — API do filtro de nomes
+
+**Para:** Integrações · Quiosque
+
+Qualquer sistema que pede o nome do cliente (quiosques, sites, apps) pode saber, **antes de enviar o pedido**, se esse nome pode aparecer no painel de retirada, com as regras que a conta configurou para o seu canal. A lista de termos nunca sai do Fire.
+
+- **[Filtro de nomes: política](/pt/api-reference/name-filter-policy)** (`GET /api/v1/external/name-filter/policy`) — as regras do campo para uma loja e um canal: `enabled`, tamanho, `single_word`, `max_attempts`, `fallback_template` e `format_rules`.
+- **[Filtro de nomes: validar](/pt/api-reference/name-filter-check)** (`POST /api/v1/external/name-filter/check`) — `allowed`, `reason` e `display_name`, o nome que vai em `additionalInfo.kiosk.buzzer_name`. Uma recusa é um `200` com `allowed: false`, não um erro.
+- **`channel_code`** é opcional: sem ele, as duas respondem como `KIOSK`. Um canal que não existe no Fire responde `400 INVALID_CHANNEL`.
+- **Autenticação:** API key vinculada a uma conta, com o scope `name-filter:check` ou `kiosks:write`. As keys de quiosque funcionam sem mudanças.
+- **Limites:** 600 consultas por minuto por loja e 60 respostas `404` por minuto por conta. Hoje estão em modo registro: não bloqueiam.
+
+As rotas do quiosque `/api/v1/kiosks/name-policy` e `/api/v1/kiosks/name-check` continuam iguais. A configuração está em [Nomes do painel de retirada](/pt/manuals/kiosk/name-filter).
+
+Atualizado em **EN / ES / PT**.
+
+## 15 de novembro de 2026 — Numeração na injeção: status fiscal, tipo de documento e consumidor final
+
+**Para:** Integrações, provedores fiscais
+
+Mudanças para os vendors que numeram na injeção.
+
+- **Status fiscal:** o pedido que nasce aberto passa de `awaiting_payment` para `processing` quando é pago e a sua nota é numerada. O aviso [`order.status_updated`](/pt/events/order-status-updated) `fiscal` / `numbered` informa isso com `previousStatus: awaiting_payment` e `status: processing`. Com o **cancelamento fiscal ao cancelar**, o pedido cancelado com a nota de crédito do Fire fica em `cancelled`, não mais em `not_issued`. Ver [Listar pedidos](/pt/api-reference/list-orders).
+- **[Impressão fiscal](/pt/api-reference/fiscal-print) v2:** quando `fiscal.source` é `representation`, `fiscal.documentType` traz o canônico `SALE_INVOICE` ou `CREDIT_NOTE`, igual a `fiscalRepresentation.documentType`. Antes chegava `unknown`. A v1 não muda.
+- **Consumidor final:** com a regra da conta ligada, o provedor recebe `FINAL_CONSUMER` em `client` e em `billingInformation`, também quando o caixa enviou um documento que não passou na validação, e sem os dados pessoais desse comprador. Ver o [contrato do provedor](/pt/fiscal-providers/contract).
+- **Valores sem detalhamento:** se a venda não traz `taxes`, a entrada de IVA na alíquota do país usa como base o cobrado sem o IVA, então uma venda com desconto não sai mais sem impostos.
+
+Atualizado em **EN / ES / PT**.
+
+## 15 de novembro de 2026 — Cancelar pedido: a recusa fiscal como regra fixa
+
+**Para:** Integrações
+
+Com o **cancelamento fiscal ao cancelar** ligado, o `409` de [Cancelar pedido](/pt/api-reference/cancel-order-partners#regras-fixas-do-fire) quando a nota de crédito não sai passa a ser uma regra fixa da política de cancelamento, com a mesma forma de qualquer outra recusa. **Os códigos não mudam** (`FISCAL_VOID_FAILED`, `FISCAL_INVOICE_UNRESOLVED`).
+
+- **`message`** é o nome da regra, no idioma de `?locale=`; **`data.reasonDetail`** explica o que aconteceu e o que fazer, e **`data.resolvedFrom`** diz com quais dados se decidiu.
+- **`data.retryable`** e **`data.fiscal`** continuam iguais: decida por `code` + `data.retryable`, mostre ao operador de caixa `message` e `reasonDetail`, e guarde `data.fiscal.failure` nos seus logs.
+- Uma venda cuja nota de crédito **já foi recusada** responde `FISCAL_VOID_FAILED` («A nota de crédito foi recusada») em vez de `FISCAL_REPRESENTATION_NOT_VOIDED`, e a [elegibilidade de cancelamento](/pt/api-reference/cancellation-eligibility#códigos-de-recusa) já o antecipa.
+- **Documento já cancelado pelo emissor:** se o callback dele deixou o estado fiscal em `cancelled` e o pedido continua vivo, o cancelamento agora responde `200` e cancela o pedido, sem pedir outra nota de crédito. Antes respondia `409 FISCAL_ALREADY_CANCELLED` a cada tentativa e o pedido não podia ser cancelado; Cancelar pedido já não o devolve (`/fiscal/numbering` com `CANCEL` sim, porque ali pediria outra nota de crédito).
+
+Atualizado em **EN / ES / PT**.
+
+## 13 de novembro de 2026 — Eventos de pedido: descrições do catálogo e tipo de produto do menu
+
+**Para:** Integrações
+
+As linhas dos eventos de pedido ([`order.opened`](/pt/events/order-opened), [`order.completed`](/pt/events/order-completed), [`order.cancelled`](/pt/events/order-cancelled), [`order.invoiced`](/pt/events/order-invoiced) e [`order.reversed`](/pt/events/order-reversed)) mudam em duas coisas:
+
+- **`descriptions`** (novo, opcional): `{ marketing, ops }` com as descrições do produto no catálogo da Fire, em cada linha e em cada modificador. Útil, por exemplo, para mostrar na cozinha o que compõe um combo. Não vem se o produto não está no catálogo ou não tem descrições.
+- **`itemType`** vem do menu configurado na Fire quando o produto está no catálogo, mesmo que o canal tenha enviado outro tipo ou nenhum. Antes era o tipo enviado pelo canal.
+- Em [Obter pedido](/pt/api-reference/get-order) e [Listar pedidos](/pt/api-reference/list-orders), `orderLines` traz o mesmo (`descriptions`, `item_type` do menu) mais `reported_item_type`, informativo: o tipo enviado pelo canal quando não coincide com o menu.
+
+Na [injeção de pedidos](/pt/api-reference/inject-order-partners#rejeição-por-regras-de-validação) há uma regra nova que o seu vendor pode ativar por canal: `PRODUCT_TYPE_MISMATCH` rejeita o pedido quando um produto chega com um `type` diferente do menu ou sem `type`. Vem desligada. Se o seu receptor valida os eventos com um esquema estrito, ajuste-o para aceitar `descriptions`.
+
+Atualizado em **EN / ES / PT**.
+
+## 13 de novembro de 2026 — Numeração fiscal dentro da injeção (desligada por padrão)
+
+**Para:** Integrações
+
+O Fire agora pode numerar a venda dentro da injeção do pedido e da confirmação da cobrança, assim o
+caixa não chama `POST /fiscal/numbering` antes. **Está desligada por padrão** e é ligada por vendor;
+até lá nada muda e as duas respostas trazem `fiscal: null`.
+
+- [Injetar pedido](/pt/api-reference/inject-order-partners#numeração-fiscal-na-injeção), [Criar pedido](/pt/api-reference/create-order) e [Criar pedido v2](/pt/api-reference/create-order-v2): a venda que nasce paga é numerada na mesma requisição, que pode demorar até uns 5 s a mais. A resposta traz `fiscal` com `action` (`CONTINUE` ou `REFUND`), `requestStatus` e `failure`. Com `REFUND` o pedido não é criado: `400` com `details.code: FISCAL_NUMBERING_FAILED`.
+- [Confirmar pagamento](/pt/api-reference/confirm-payment#numeração-fiscal-na-cobrança): o pedido que nasce aberto é numerado ao ser cobrado. Campo novo opcional `device`: o caixa que cobra.
+- **Provedor fora do ar ou lento:** o Fire espera o provedor fiscal no máximo 5 s (2,8 s por padrão). O teto cai de 8 s para 5 s **também em `POST /fiscal/numbering`**. Depois de 5 falhas seguidas o Fire para de chamar um provedor fora do ar por 30 s, para não segurar a venda.
+- **Os endpoints `/fiscal/numbering` estão descontinuados:** continuam funcionando como hoje até o fim de dezembro de 2026, quando são desligados. Planeje a mudança antes. A numeração agora vai direto na injeção.
+- **Cancelar o pedido cancela o comprovante** (cancelamento fiscal ao cancelar, desligado por padrão, por vendor): [Cancelar pedido](/pt/api-reference/cancel-order-partners#a-ordem-dos-passos-depende-do-gateway-fiscal) pede a nota de crédito ao provedor antes de cancelar, e responde `409 FISCAL_VOID_FAILED` se não conseguir. Campo novo opcional `device` e bloco `fiscal` no `200`.
+
+Antes de ser ligada para o seu vendor, os seus caixas precisam ler `fiscal.action` e devolver o dinheiro com `REFUND`.
+
+Atualizado em **EN / ES / PT**.
+
+## 12 de novembro de 2026 — `order.status_updated` v2: acompanhamento do pedido na cozinha, no pedido e na nota fiscal
+
+**Para:** Integrações
+
+[`order.status_updated`](/pt/events/order-status-updated) deixa de informar só a cozinha. Agora avisa tudo o que acontece com o pedido, em três trilhas:
+
+- **Cozinha** (`kds`): `preparing`, `ready`, `dispatched` e, novo, `cancelled` quando o KDS confirma que a cozinha cancelou.
+- **Pedido** (`order`): `opened`, `corrected`, `completed`, `force_closed` (fechado automaticamente no fim do dia) e `cancelled`.
+- **Nota fiscal** (`fiscal`): `numbered`, `rejected`, `invoiced`, `cancellation_failed` (a autoridade rejeitou o cancelamento) e `reversed`.
+
+Cada fluxo escolhe no gatilho quais status recebe. **Se você não escolher nada, recebe o mesmo de antes** (`preparing`, `ready`, `dispatched`). O aviso adiciona três campos em `data`: `source`, `lifecycle` e `fiscal`. Se o seu receptor valida o corpo com um esquema estrito, ajuste-o para aceitá-los. Para ordenar os avisos: `rank` na cozinha e no pedido, `fiscal.sequence` na nota fiscal. O contrato anterior fica na [v1](/pt/events-v1/order-status-updated).
+
+Atualizado em **EN / ES / PT**.
+
+## 12 de novembro de 2026 — Configuração de formas de pagamento (v2): quem credencia
+
+**Para:** Integrações
+
+A [configuração de formas de pagamento (v2)](/pt/api-reference/payment-methods-config-v2) agora diz quem credencia cada forma: a credenciadora configurada na Fire, por loja e por terminal. É um campo novo e retrocompatível: o que você já lê não muda.
+
+- **`stores[].methods[].acquirer`** (`object | null`) — a credenciadora que vale na loja (loja → conta): `acquirerId`, `code`, `name`, `documentType`, `documentNumber` e `level`, que diz de qual nível vem. `null` = nada configurado ou credenciadora inativa ou excluída.
+- **`stores[].methods[].devices[].acquirer`** (`object | null`) — o mesmo, valendo no terminal (terminal → loja → conta). Um terminal com credenciadora própria agora aparece em `devices`.
+
+É o que está configurado na Fire, apenas informativo: não substitui nem serve para preencher o `acquirer` de cada pagamento do pedido, que é um dado fiscal e continua sendo enviado pelo caixa.
+
+Atualizado em **EN / ES / PT**.
+
+## 12 de novembro de 2026 — Eventos de pedido: credenciadora configurada em cada pagamento
+
+**Para:** Integrações
+
+Cada pagamento de `payments.paymentMethods[]` nos eventos de pedido ([`order.opened`](/pt/events/order-opened), [`order.completed`](/pt/events/order-completed), [`order.invoiced`](/pt/events/order-invoiced), [`order.cancelled`](/pt/events/order-cancelled), [`order.reversed`](/pt/events/order-reversed)) agora traz **`acquirerConfigured`**: quem credencia esse pagamento segundo a configuração da sua conta na Fire, resolvido terminal → loja → conta. É a mesma credenciadora que a [configuração de formas de pagamento (v2)](/pt/api-reference/payment-methods-config-v2) devolve, congelada no pagamento ao salvá-lo.
+
+- **`acquirerConfigured`** (`object | null`) — `code`, `name`, `documentType`, `documentNumber` e `level` (`device`, `store` ou `account`). `null` quando não há nada configurado, quando a credenciadora está inativa ou excluída, quando a Fire não consegue saber com certeza qual terminal cobrou, e nos pedidos salvos antes desta mudança.
+- **[Listar pedidos](/pt/api-reference/list-orders) e [Obter pedido](/pt/api-reference/get-order)** devolvem o mesmo valor em `paymentMethods[].details.acquirer_configured`, em snake_case.
+- **Nada mais muda.** `acquirer` (o dado fiscal que o caixa envia), `processor`, `method` e `paymentMethodCode` continuam iguais. `documentNumber` não é o CNPJ fiscal da credenciadora: não serve para preencher `acquirer`. A Fire sempre preenche o campo; um valor que você envie é sobrescrito.
+
+É uma chave nova: se o seu consumidor valida os eventos de forma estrita, ele deve aceitar chaves que não conhece. Veja [Credenciadora configurada](/pt/events/order-completed#credenciadora-configurada).
+
+Atualizado em **EN / ES / PT**.
+
+## 11 de novembro de 2026 — Fechamento do dia: bandeiras e caixa por turno
+
+**Para:** Integrações
+
+Um endpoint novo devolve o dia fechado de uma loja com o detalhe que o evento [`store.business_day_closed`](/pt/events/store-day-closed) não carrega.
+
+- **[Fechamento do dia](/pt/api-reference/business-day-close)** — `GET /api/v2/external/stores/{storeId}/business-days/{date}`. Pagamentos agrupados por meio → processador → bandeira do cartão, dinheiro entregue e troco, e a conferência de cada turno: fundo de troco, dinheiro recebido, sangrias, dinheiro contado e diferença. API key com o novo scope `business-days:read`, vendor-scoped.
+- **[Conciliações de caixa (v2)](/pt/api-reference/cash-reconciliations-v2)** — os turnos que você reporta são lidos de volta por este endpoint.
+
+Os dias fechados antes deste endpoint voltam sem bandeiras nem dinheiro entregue (`null`): o Fire não os reconstrói.
+
+Atualizado em **EN / ES / PT**.
+
+## 9 de novembro de 2026 — Eventos de catálogo: `menu.updated`, `product.updated` e callbacks de resultado
+
+**Para:** Integrações
+
+O Integration Flows agora entrega também o catálogo: o cardápio de cada loja, canal e tipo de serviço, e os esgotados e mudanças de preço entre um cardápio e o seguinte. São habilitados por conta.
+
+- **[`menu.updated`](/pt/events/menu-updated)** — o cardápio completo de uma terna (loja × canal × tipo de serviço) toda vez que é sincronizado. Substituição total; `data.menuSyncId` identifica a terna.
+- **[`product.updated`](/pt/events/product-updated)** — um patch com só os produtos que mudaram e só o bloco que mudou (`availability` ou `pricing`), com todas as ternas afetadas em `targets[].channels`.
+- **Retirada do cardápio** — ao desatribuir o cardápio ou a lista de preços de uma terna chega um `menu.updated` com o último cardápio que ela recebeu e `menus[0].status: "INACTIVE"`. Veja [Retirada](/pt/events/menu-updated#retirada).
+- **Callbacks de resultado** — se o seu sistema processa de forma assíncrona, informe o resultado final com os endpoints de [cardápio](/pt/api-reference/catalog-menu-result), [produtos](/pt/api-reference/catalog-product-result) e [loja](/pt/api-reference/catalog-store-result), devolvendo o `event.id` que você recebeu. API key com o scope `webhooks:catalog`.
+- **Referência de webhooks** — [`menu.updated`](/pt/webhook-reference/menu-updated), [`product.updated`](/pt/webhook-reference/product-updated), [`product.price_updated`](/pt/webhook-reference/product-price-updated) e [`product.availability_changed`](/pt/webhook-reference/product-availability-changed) ficam marcados como o **formato legado** das integrações existentes. Continuam funcionando e não mudam.
+
+Retrocompatível: as integrações existentes não mudam.
+
+Atualizado em **EN / ES / PT**.
+
+## 9 de novembro de 2026 — Forma e processador separados nos pagamentos
+
+**Para:** Integrações
+
+O pagamento de um pedido distingue a **forma** (`method`: `CASH`, `CREDIT`, `DEBIT`, `DIGITAL`, `IFOOD`…) de **quem processou a cobrança** (`processor`: `PIX`, o agregador). Até agora o Fire deduzia a forma do `processor`, então um PIX ficava como `DIGITAL` nos dois campos.
+
+- **[Criar pedido](/pt/api-reference/create-order)** — `paymentMethods[].method` novo e recomendado. Se não vier, o Fire pega a forma do catálogo pelo `processor` e, se também não estiver lá, usa o `processor` em maiúsculas, como até agora. Nenhum pedido é rejeitado por isso.
+- **[Criar pedido v2](/pt/api-reference/create-order-v2)** — `details.processor` agora é respeitado: antes o Fire copiava ali o `method`. Se vier vazio, usa-se o `method`.
+- **[Eventos](/pt/events/order-completed)** — `payments.paymentMethods[].method` novo, junto com `processor`, que agora é o processador real.
+- **[Configuração de formas de pagamento (v2)](/pt/api-reference/payment-methods-config-v2)** — cada forma traz `processors`: o que enviar em `processor` (Digital → `pix`).
+
 ## 6 de novembro de 2026 — Numeração fiscal: Argentina e `documentNumber` na raiz
 
 **Para:** Integrações

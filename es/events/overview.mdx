@@ -6,7 +6,7 @@ description: "Fire es event-driven. Cuando algo significativo pasa dentro de Fir
 Fire emite **eventos** cada vez que ocurre una transición de negocio relevante — una orden se completa, una orden se cancela, un documento fiscal es autorizado por la autoridad tributaria, la cocina avanza un pedido. Cada evento se entrega a tu endpoint por un **Integration Flow** que configuras en el dashboard de Fire.
 
 <Note>
-  Fire emite hoy **seis** tipos de evento de orden y **dos** de tienda: [`order.opened`](/es/events/order-opened), [`order.completed`](/es/events/order-completed), [`order.cancelled`](/es/events/order-cancelled), [`order.invoiced`](/es/events/order-invoiced), [`order.reversed`](/es/events/order-reversed) y [`order.status_updated`](/es/events/order-status-updated), más el evento programado [`store.business_day_closed`](/es/events/store-day-closed) al cierre del día, y [`store.updated`](/es/events/store-updated) cada vez que se publica la configuración de una tienda.
+  Fire emite hoy **seis** tipos de evento de orden, **cuatro** de tienda y **dos** de catálogo: [`order.opened`](/es/events/order-opened), [`order.completed`](/es/events/order-completed), [`order.cancelled`](/es/events/order-cancelled), [`order.invoiced`](/es/events/order-invoiced), [`order.reversed`](/es/events/order-reversed) y [`order.status_updated`](/es/events/order-status-updated), más el evento programado [`store.business_day_closed`](/es/events/store-day-closed) al cierre del día, [`store.register_closed`](/es/events/store-register-closed) cada vez que se cierra una caja, [`store.register_close_corrected`](/es/events/store-register-close-corrected) cada vez que se corrige lo contado en un cierre de caja, [`store.updated`](/es/events/store-updated) cada vez que se publica la configuración de una tienda, y los de catálogo [`menu.updated`](/es/events/menu-updated) (se sincronizó el menú de una terna) y [`product.updated`](/es/events/product-updated) (cambió la disponibilidad o el precio de productos).
 </Note>
 
 ## Fire es la fuente de verdad del ciclo de vida
@@ -53,6 +53,12 @@ sequenceDiagram
     F->>Y: order.status_updated
     end
 
+    Note over F: cierre de caja (POS o Backoffice)
+    F->>Y: store.register_closed
+
+    Note over F: corrección del cierre de caja (POS o Backoffice)
+    F->>Y: store.register_close_corrected
+
     Note over F: cierre del día (programado)
     F->>Y: store.business_day_closed
 ```
@@ -82,17 +88,17 @@ flowchart LR
     style FIRE fill:#1E293B,color:#F8FAFC,stroke:#1E293B
 ```
 
-Fíjate en los **dos circuitos de ida y vuelta**: Fire le avisa al facturador (②), el facturador resuelve con la autoridad (③) y **le responde a Fire** por el callback (④) — recién entonces Fire emite `order.invoiced` / `order.reversed` (⑤). Lo mismo con cocina: Fire despacha la orden al KDS (⑥), el KDS **reporta el avance a Fire** (⑦) y Fire emite `order.status_updated` (⑧). Nada se entera "por su cuenta": todo pasa por Fire y sale de Fire — incluido el `store.business_day_closed` (⑨) al cierre del día.
+Fíjate en los **dos circuitos de ida y vuelta**: Fire le avisa al facturador (②), el facturador resuelve con la autoridad (③) y **le responde a Fire** por el callback (④) — recién entonces Fire emite `order.invoiced` / `order.reversed` (⑤). Lo mismo con cocina: Fire despacha la orden al KDS (⑥), el KDS **reporta el avance a Fire** (⑦) y Fire emite `order.status_updated` (⑧) — el mismo aviso de seguimiento que Fire emite también por cada cambio de la orden y de la factura. Nada se entera "por su cuenta": todo pasa por Fire y sale de Fire — incluido el `store.business_day_closed` (⑨) al cierre del día.
 
 ### Una acción, un evento
 
-Cada acción de negocio es su **propio** evento con su **propio** `event.id` — `order.invoiced` para una autorización fiscal, `order.reversed` para una cancelación, cada `order.status_updated` para una transición de cocina. Nunca se colapsan: autorizar una orden y luego cancelarla son dos eventos distintos con dos ids distintos.
+Cada acción de negocio es su **propio** evento con su **propio** `event.id` — `order.invoiced` para una autorización fiscal, `order.reversed` para una cancelación, cada `order.status_updated` para cada cambio de seguimiento (cocina, orden o factura). Nunca se colapsan: autorizar una orden y luego cancelarla son dos eventos distintos con dos ids distintos.
 
 Esto define cómo Fire matchea los **reportes inbound** que disparan esas acciones:
 
-- **Un reporte referencia el evento de *esa* acción.** Cuando le reportás una cancelación a Fire, ecoa el `event.id` del evento de cancelación — no el de la autorización. Cada `(orderId, eventId)` se ingresa exactamente una vez.
-- **Reenviar el mismo reporte es seguro.** El mismo `(orderId, eventId)` con el mismo tipo es un replay idempotente — Fire devuelve el registro existente y no procesa nada dos veces (`202`, `duplicate: true`). Podés regenerar tu propio id de proveedor libremente.
-- **No podés colgar una acción del evento de otra.** Reportar una cancelación reusando el `eventId` de la autorización se rechaza con **`409`** — aceptarlo te diría que la cancelación tuvo éxito mientras Fire nunca canceló. Cada acción debe referenciar su propio evento emitido por Fire.
+- **Un reporte referencia el evento de *esa* acción.** Cuando le reportas una cancelación a Fire, ecoa el `event.id` del evento de cancelación — no el de la autorización. Cada `(orderId, eventId)` se ingresa exactamente una vez.
+- **Reenviar el mismo reporte es seguro.** El mismo `(orderId, eventId)` con el mismo tipo es un replay idempotente — Fire devuelve el registro existente y no procesa nada dos veces (`202`, `duplicate: true`). Puedes regenerar tu propio id de proveedor libremente.
+- **No puedes colgar una acción del evento de otra.** Reportar una cancelación reusando el `eventId` de la autorización se rechaza con **`409`** — aceptarlo te diría que la cancelación tuvo éxito mientras Fire nunca canceló. Cada acción debe referenciar su propio evento emitido por Fire.
 
 <Note>
   **Una excepción — el recorrido de cocina.** El KDS reporta `preparing` → `ready` → `dispatched` contra **un** `eventId` (el del dispatch), distinguidos por `eventType` — así que el mismo `eventId` con un type distinto es un **paso nuevo**, no un conflicto. La regla de arriba (un `eventId` por acción) aplica para fiscal (una acción = un evento); el recorrido del KDS comparte un evento de dispatch entre sus pasos. En ambos casos, un reporte debe referenciar un evento emitido por Fire, y la misma `(orderId, eventId, eventType)` se ingresa una vez.
@@ -143,10 +149,10 @@ Cuando dispara un flow, tu endpoint recibe un `POST` HTTP. El body tiene **tres 
 
   <Expandable title="event">
     <ResponseField name="id" type="string">
-      Identificador de esta **ejecución del flow**. Es el mismo en los reintentos del propio nodo HTTP, pero es **nuevo** cuando Fire reencola la entrega o alguien la reproduce a mano — así que no identifica el hecho. Para deduplicar usa una llave de dominio: `data.orderId` + `event.type` + `event.emittedAt` en los eventos de orden, `data.publication.id` en `store.updated`, `data.businessDayId` en `store.business_day_closed`. La llave de orden cubre los reencolados automáticos; una reproducción manual desde el dead letter llega como evento nuevo. Ver [Idempotencia de tu lado](/es/events/delivery#idempotencia-de-tu-lado).
+      Identificador de esta **ejecución del flow**. Es el mismo en los reintentos del propio nodo HTTP, pero es **nuevo** cuando Fire reencola la entrega o alguien la reproduce a mano — así que no identifica el hecho. Para deduplicar usa una llave de dominio: `data.orderId` + `event.type` + `event.emittedAt` en los eventos de orden, `data.publication.id` en `store.updated`, `data.businessDayId` en `store.business_day_closed`, `data.registerSessionId` en `store.register_closed`, `data.correction.id` en `store.register_close_corrected`. La llave de orden cubre los reencolados automáticos; una reproducción manual desde el dead letter llega como evento nuevo. Ver [Idempotencia de tu lado](/es/events/delivery#idempotencia-de-tu-lado).
     </ResponseField>
     <ResponseField name="type" type="string">
-      Tipo de evento. Uno de: `order.opened`, `order.completed`, `order.cancelled`, `order.invoiced`, `order.reversed`, `order.status_updated`, `store.business_day_closed`, `store.updated`.
+      Tipo de evento. Uno de: `order.opened`, `order.completed`, `order.cancelled`, `order.invoiced`, `order.reversed`, `order.status_updated`, `store.business_day_closed`, `store.register_closed`, `store.register_close_corrected`, `store.updated`, `menu.updated`, `product.updated`.
     </ResponseField>
     <ResponseField name="emittedAt" type="string">
       Timestamp ISO 8601 UTC del momento en que Fire **emitió el hecho** — cuando el evento se encoló. **Es estable entre reintentos**: todas las entregas reencoladas del mismo evento traen el mismo valor; una reproducción manual desde el dead letter trae uno nuevo. **Ordena los eventos por este campo**: las entregas pueden llegar tarde o desordenadas, así que ni el orden de llegada ni `createdAt` te dicen qué hecho ocurrió primero. Solo te llega si el body de tu flow lo incluye: si tu flow se creó antes de que existiera este campo, agrega `"emittedAt": "{{trigger.event.emittedAt}}"` al bloque `event` del body del nodo HTTP — el path ya está disponible.
@@ -170,10 +176,15 @@ Cuando dispara un flow, tu endpoint recibe un `POST` HTTP. El body tiene **tres 
 | [`order.cancelled`](/es/events/order-cancelled) | Snapshot V4 de orden + bloque `cancellation` de auditoría, con `cancellation.fiscal` (`status`, `authority`) cuando la orden tenía un documento autorizado |
 | [`order.invoiced`](/es/events/order-invoiced) | Snapshot V4 de orden + bloque `fiscal`: `authority` (campos canónicos, `amounts`, `countryData`, `graphic`), `history`, `compensates` |
 | [`order.reversed`](/es/events/order-reversed) | Snapshot V4 de orden + bloque `cancellation` de auditoría + `cancellation.fiscal` con el documento cancelado, `history` y `compensates` |
-| [`order.status_updated`](/es/events/order-status-updated) | Payload liviano, **no** el snapshot V4 completo: identidad de la orden (`orderId`, `orderCode`, `externalOrderId`, `businessDayDate`, `status`), `channel` (`code`, `uid`), una tienda mínima (`code`, `name`, `account`, `vendor`), `fulfillment.service.code` y el bloque `kitchen` (status, previousStatus, history del recorrido) |
+| [`order.status_updated`](/es/events/order-status-updated) | Aviso liviano de seguimiento, **no** el snapshot V4 completo: identidad de la orden (`orderId`, `orderCode`, `externalOrderId`, `businessDayDate`, `status`), `channel` (`code`, `uid`), una tienda mínima (`code`, `name`, `account`, `vendor`), `fulfillment.service.code`, `source` (`kds` / `order` / `fiscal`) y solo el bloque de su carril: `kitchen`, `lifecycle` o `fiscal` (los otros dos en `null`) |
+| [`store.business_day_closed`](/es/events/store-day-closed) | Un aviso thin de que el día cerró: `businessDayId`, `businessDayDate`, `timezone`, `status`, `openedAt`, `closedAt`, `closedBy` y una tienda mínima |
+| [`store.register_closed`](/es/events/store-register-closed) | El cuadre completo de una caja: `registerSessionId`, `businessDayDate`, `postClose`, `closedBy` (`cashier` / `admin`), `operator`, `terminal`, `cash` — los mismos nombres que `cash.shifts[]` de [Cierre de día](/es/api-reference/business-day-close), en decimales de `cash.currency`, con `changeOutsideDrawer` — y una tienda mínima |
+| [`store.register_close_corrected`](/es/events/store-register-close-corrected) | La misma forma que `store.register_closed`, con el cuadre ya corregido en `cash`, más el bloque `correction` (`id`, `sequence`, `correctedAt`, `reason`, `correctedBy`, `authorization`, `afterDayClose`, `previous`) |
 | [`store.updated`](/es/events/store-updated) | La tienda completa: bloque `store` V4 + `metadata`, `channels[]` con horarios resueltos, `operationSchedule`, `salesSchedule` y el bloque `publication` (`id`, `sequence`, `reason`, …) |
+| [`menu.updated`](/es/events/menu-updated) | El menú completo de una terna (tienda × canal × tipo de servicio): contexto (`store`, `channel`, `fulfillment`, `menuSyncId`, `groupId`) y `menu` con productos, categorías, grupos de opciones y horarios |
+| [`product.updated`](/es/events/product-updated) | Un parche: `changes`, `targets[]` con la tienda y sus ternas afectadas, y `products[]` con solo el bloque que cambió (`availability` o `pricing`) |
 
-El bloque `store` completo —con `email`, `metadata` y `locationInfo.country.phoneCode`— viaja en los eventos que llevan el snapshot completo de la orden (`order.opened`, `order.completed`, `order.cancelled`, `order.invoiced`, `order.reversed`) y en `store.updated`. `order.status_updated` y `store.business_day_closed` llevan una referencia mínima de la tienda.
+El bloque `store` completo —con `email`, `metadata` y `locationInfo.country.phoneCode`— viaja en los eventos que llevan el snapshot completo de la orden (`order.opened`, `order.completed`, `order.cancelled`, `order.invoiced`, `order.reversed`) y en `store.updated`. `order.status_updated`, `store.business_day_closed`, `store.register_closed` y `store.register_close_corrected` llevan una referencia mínima de la tienda.
 
 ### `_meta`
 
@@ -235,8 +246,9 @@ app.post("/fire/events", express.json(), async (req, res) => {
   res.status(200).end();
 
   // 2. Deduplica por una llave de dominio — event.id cambia cuando Fire reencola una entrega
-  const key = data?.publication?.id ?? data?.businessDayId
-    ?? `${data?.orderId}:${event.type}:${event.emittedAt}`;
+  const key = data?.publication?.id ?? data?.businessDayId ?? data?.correction?.id ?? data?.registerSessionId
+    ?? (event.type === "order.status_updated" ? statusKey(data)
+        : `${data?.orderId}:${event.type}:${event.emittedAt}`);
   if (seen.has(key)) return;
   seen.set(key, Date.now());
 
@@ -249,11 +261,27 @@ app.post("/fire/events", express.json(), async (req, res) => {
     case "order.cancelled":     return onOrderCancelled(data);
     case "order.invoiced":       return onOrderInvoiced(data);
     case "order.reversed":       return onOrderReversed(data);
-    case "order.status_updated": return onKitchenAdvance(data);
+    case "order.status_updated": return onStatusUpdate(data);
     case "store.updated":        return onStoreUpdated(data);
     default: console.warn("Tipo de evento Fire desconocido", event.type);
   }
 });
+
+// order.status_updated: una llave por cambio de seguimiento, según el carril (ver la página del evento)
+function statusKey(d) {
+  if (d.source === "kds") return `${d.orderId}:kds:${d.kitchen.status}`;
+  if (d.source === "order") return `${d.orderId}:order:${d.lifecycle.event}:${d.lifecycle.revision ?? ""}`;
+  return `${d.orderId}:fiscal:${d.fiscal.sequence}`;
+}
+
+// Solo viene lleno el bloque del carril; los otros dos llegan en null
+function onStatusUpdate(d) {
+  switch (d.source) {
+    case "kds":    return onKitchenAdvance(d.kitchen, d);
+    case "order":  return onOrderMovement(d.lifecycle, d);
+    case "fiscal": return onInvoiceMovement(d.fiscal, d);
+  }
+}
 
 app.listen(8080);
 ```
@@ -266,7 +294,7 @@ app.listen(8080);
     Valida la credencial de auth que envía el flow (Bearer token, API key u OAuth2 access token). Rechaza cualquier petición que no haga match.
   </Step>
   <Step title="Deduplica">
-    Busca una **llave de dominio** en un store — `data.orderId` + `event.type` + `event.emittedAt` en eventos de orden, `data.publication.id` en `store.updated`, `data.businessDayId` en `store.business_day_closed`. Si ya lo procesaste, salta. La llave de orden cubre los reencolados automáticos; una reproducción manual desde el dead letter llega como evento nuevo — si ya procesaste ese hecho, decide por el estado de la orden en tu sistema. No uses `event.id`: cambia cuando Fire reencola una entrega.
+    Busca una **llave de dominio** en un store — `data.orderId` + `event.type` + `event.emittedAt` en eventos de orden, `data.publication.id` en `store.updated`, `data.businessDayId` en `store.business_day_closed`, `data.registerSessionId` en `store.register_closed`, `data.correction.id` en `store.register_close_corrected`. Si ya lo procesaste, salta. La llave de orden cubre los reencolados automáticos; una reproducción manual desde el dead letter llega como evento nuevo — si ya procesaste ese hecho, decide por el estado de la orden en tu sistema. No uses `event.id`: cambia cuando Fire reencola una entrega.
   </Step>
   <Step title="Valida el payload">
     Chequea que `event.type` sea lo que esperas y que el bloque `data` tenga los campos esperados. Devuelve `400` ante inputs malformados para que no entren en tu cola de retry desde Fire.
