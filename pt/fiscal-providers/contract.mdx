@@ -8,6 +8,14 @@ description: "O que enviamos a um provedor fiscal e o que esperamos de volta. É
   por que o contrato usa o vocabulário do FIRE e não o do órgão fiscal.
 </Info>
 
+<Note>
+  **Esta página descreve o contrato v2**, vigente desde 2026-11-07: uma única rota de numeração
+  com o país no body, um healthcheck, e um `document` cujos campos a conta define por vendor.
+  **v1** —uma rota por país, com um `document` fixado pelo FIRE para cada país— está congelado:
+  só os provedores do Equador e da Colômbia continuam usando-o, até migrarem. Um provedor novo
+  implementa v2. Veja [Migrar de v1 para v2](#9-migrar-de-v1-para-v2).
+</Note>
+
 ## 1. Autenticação
 
 São duas direções distintas e convém não confundi-las.
@@ -40,8 +48,8 @@ nada a comparar.
 </Note>
 
 <Warning>
-  **Essa chave não trafega até o provedor.** A chamada que sai em direção a ele leva apenas
-  `x-api-key` e `Content-Type`. Se você implementar a deduplicação do lado do provedor, faça por
+  **Essa chave não trafega até o provedor.** A chamada que sai em direção a ele leva
+  `x-api-key`, `Content-Type` e os headers adicionais que a conta configurar. Se você implementar a deduplicação do lado do provedor, faça por
   `orderCode`.
 </Warning>
 
@@ -54,45 +62,51 @@ para configurar.
 | Header | Tipo | |
 |---|---|---|
 | `x-api-key` | string | **obrigatório** |
+| headers adicionais | string | opcionais — só os que a conta configurar |
 
-A key fica guardada cifrada na configuração da conta e não sai da instância. É **write-only** no
-backoffice: é carregada, nunca exibida.
+**Headers adicionais.** Se o seu serviço precisa de algo além da key —um identificador de
+cliente, um header de tenant— a conta os configura para o vendor na tela de **Faturamento**, e o
+FIRE os envia em cada chamada: numeração e healthcheck. Nunca substituem `x-api-key`: se um for
+configurado com esse nome, vale a key do vendor.
+
+A key e os valores dos headers ficam guardados cifrados na configuração da conta e não saem da
+instância. No backoffice a key aparece mascarada, e revelá-la deixa registro de quem o fez.
+
+O provedor deve poder **rotacioná-la sem interromper o serviço** — aceitando a key anterior
+durante uma janela de sobreposição. Sem isso, rotacionar significa uma interrupção de faturamento
+coordenada, e na prática vira keys que nunca são rotacionadas.
 
 ---
 
-## 2. Endpoint — um por país
+## 2. Endpoints
+
+Duas rotas, ambas relativas ao `baseUrl` que a conta configura para o vendor:
+
+| Rota | Para quê |
+|---|---|
+| `POST {baseUrl}/api/v2/fiscal/prekeys` | Numerar uma venda ou um cancelamento. Está no caminho crítico da venda |
+| `GET {baseUrl}/api/v2/fiscal/health` | Healthcheck. O FIRE o chama quando a conta testa a conexão pelo backoffice. Nunca numera |
+
+### 2.1 Numeração — uma rota para todos os países
 
 ```
-POST {baseUrl}/api/v1/fiscal/{country}/prekeys
+POST {baseUrl}/api/v2/fiscal/prekeys
 Content-Type: application/json
 x-api-key: <api key do provedor>
 ```
 
-`{country}` é o código **ISO 3166-1 alpha-2 em minúsculas**.
+**O país trafega no body**, em `country` (ISO 3166-1 alfa-2), não na rota. O FIRE o resolve antes
+de chamar —vem da loja— e o envia em cada requisição. Quais países você atende e como os roteia
+internamente é assunto seu.
 
-```
-POST {baseUrl}/api/v1/fiscal/ec/prekeys      Equador
-POST {baseUrl}/api/v1/fiscal/co/prekeys      Colômbia
-POST {baseUrl}/api/v1/fiscal/ar/prekeys      Argentina
-```
-
-**Uma única integração.** O provedor recebe um `baseUrl` e uma credencial; as rotas derivam do
-país. O FIRE resolve o país antes de chamar —ele sai da loja— então não há nada a descobrir nem a
-configurar à parte.
-
-<Note>
-  **Por que por país e não uma rota única.** Uma integração fiscal é construída e certificada
-  contra um órgão, e as normas mudam por país. Com uma rota por país, uma mudança no Equador é uma
-  versão do endpoint do Equador: não toca a Colômbia, não obriga a versionar tudo, e não pode
-  quebrá-lo. O versionamento fica com a mesma granularidade da mudança.
-
-  Também torna desnecessário declarar capacidades: **as rotas que existem são os países que você
-  atende**.
-</Note>
+**Uma única integração.** Um `baseUrl`, uma credencial, uma rota. Somar um país não soma rotas nem
+muda o contrato: a única coisa que varia entre países —e entre provedores— é o conteúdo de
+`document`, e seus campos são definidos pela conta (veja [5.2](#5-2-document-—-o-documento-numerado)).
 
 <Warning>
-  **Um `404` nesta rota significa "não atendo esse país"**, e é assim que reportamos. Não o use
-  para outros erros: um país suportado que falha responde `4xx`/`5xx` com o bloco `failure`.
+  **Um `404` nesta rota significa "não atendo o país de `country`"**, e é assim que reportamos.
+  Não o use para outros erros: um país suportado que falha responde `4xx`/`5xx` com o bloco
+  `failure`.
 </Warning>
 
 **Síncrono.** Esta chamada está no caminho crítico da venda: o caixa está esperando os números
@@ -104,6 +118,47 @@ numerado). Depois de 5 falhas de infraestrutura seguidas —sem resposta, `5xx`,
 para de chamar você para esse vendor por 30 segundos, e depois manda uma única venda de teste; uma
 resposta basta para voltar. A contagem é feita por cada servidor do Fire: numa queda você pode receber
 mais de 5 chamadas e mais de uma venda de teste. Recusas de negócio e erros de configuração não contam.
+
+### 2.2 Healthcheck
+
+```
+GET {baseUrl}/api/v2/fiscal/health
+x-api-key: <api key do provedor>
+```
+
+Sem body e **sem país**: responde pela conexão, não por um país. Se um país está ativo quem diz é
+a primeira numeração, com um `failure.code` concreto. Leva os mesmos headers da numeração
+—`x-api-key` mais os adicionais—, então também os testa.
+
+```json
+HTTP 200
+
+{ "status": "UP", "environment": "production" }
+```
+
+| Campo | Obr. | O que é |
+|---|---|---|
+| `status` | sim | `"UP"` quando você pode atender. Qualquer outro valor é lido como não saudável |
+| `environment` | não | O ambiente contra o qual você emite: `"production"` ou `"sandbox"`. Se vier e não coincidir com o ambiente configurado para o vendor, o teste avisa a diferença |
+
+Como o FIRE lê a sua resposta:
+
+| Você responde | O teste de conexão mostra |
+|---|---|
+| `200` com `status: "UP"` (e `environment` coincidente, se você o enviar) | Conectado |
+| `200` com `status: "UP"` e outro `environment` | Ambiente diferente |
+| `401` / `403` | Credencial rejeitada: key errada, ou falta um header exigido |
+| `404` | A URL base está errada, ou v2 ainda não foi implementado |
+| `5xx` | O provedor está fora do ar |
+| Qualquer outro código, ou um `200` sem `status: "UP"` | Respondeu algo que não é um healthcheck |
+| Sem resposta em 8 segundos, ou sem conexão | Não responde |
+
+<Note>
+  **O ambiente é declarado aqui, uma vez.** No v1 não havia healthcheck: o teste chamava a rota de
+  numeração com um body que levava só `country` e lia a rejeição, e o ambiente era verificado
+  lendo `document.ambiente` em cada numeração. No v2 quem diz é o healthcheck, e `document` não
+  precisa mais trazê-lo.
+</Note>
 
 ---
 
@@ -286,8 +341,8 @@ emissão do mesmo `orderCode` — que é a sua própria chave de idempotência, 
 | `device.name` | não | Nome do aparelho (`KIOSK`, `CAJA 3`) |
 | `device.platform` | não | `android`, `ios`, `web`… Informativo |
 | `device.metadata` | não | Chave-valor do aparelho (`ip`, …). Opaco |
-| `client` | não | **Quem comprou**, tal como o ponto de venda tem. Ver [3.5](#35-client-e-totals) |
-| `totals` | não | **O que foi cobrado**, com o detalhamento de impostos. Valores **inteiros em string, ×10.000** — a mesma escala do evento do pedido. As porcentagens NÃO são escaladas. Ver [3.5](#35-client-e-totals) |
+| `client` | não | **Quem comprou**, tal como o ponto de venda tem. Ver [3.5](#3-5-client-e-totals-—-o-que-vem-da-venda) |
+| `totals` | não | **O que foi cobrado**, com o detalhamento de impostos. Valores **inteiros em string, ×10.000** — a mesma escala do evento do pedido. As porcentagens NÃO são escaladas. Ver [3.5](#3-5-client-e-totals-—-o-que-vem-da-venda) |
 | `metadata` | não | Chave-valor **da venda**. Opaco |
 
 **Os campos vazios são omitidos.** Nunca enviamos `""`. Um campo ausente significa "não
@@ -318,7 +373,9 @@ Há dois blocos chave-valor, em níveis distintos e com propósitos distintos:
 - **`metadata`** (raiz) — atributos da **venda**, variáveis: os que mudam a cada transação e que
   algum regime exige declarar.
 
-Ambos são **opacos**: o FIRE não os interpreta nem os valida.
+Ambos são **opacos**: o FIRE não os interpreta. O da loja chega como foi cadastrado no backoffice. O
+da venda pode não vir: quais chaves viajam depende do país e do ponto de venda, então combine-as com
+a conta antes de exigi-las.
 
 #### Assim se carrega o da loja
 
@@ -497,8 +554,8 @@ Chega **inteiro, tal como o ponto de venda o montou**. Não é um subconjunto fi
 dados que não servem a nenhum órgão.
 
 <Note>
-  **`govIdType` sai de um catálogo fechado.** Estes são todos os valores que o FIRE emite, e não
-  vão chegar outros:
+  **`govIdType` sai do catálogo de documentos do FIRE.** Estes são os valores do Equador, da
+  Colômbia e do Chile; nos outros países chega o código do catálogo daquele país:
 
   | Valor | O que é | Onde se aplica |
   |---|---|---|
@@ -507,6 +564,9 @@ dados que não servem a nenhum órgão.
   | `RUC` | Registro Único de Contribuyentes | Equador |
   | `CC` | cédula de cidadania | Colômbia |
   | `NIT` | Número de Identificación Tributaria | Colômbia |
+  | `RUT` | Rol Único Tributario | Chile |
+  | `CE` | cédula de estrangeiro | Colômbia |
+  | `PASSPORT` | passaporte | Equador, Colômbia |
 
   Traduzi-los para o código que o seu órgão exige é parte da sua implementação, assim como o resto
   da tradução para a língua do regime.
@@ -697,12 +757,12 @@ pontas ao mesmo tempo.
 
 ## 5. Resposta bem-sucedida
 
-A resposta tem **duas partes com regras distintas**:
+A resposta tem **duas partes com regras diferentes**:
 
-- **O envelope** — idêntico em todos os países. É com ele que o FIRE opera: decide se tenta de
-  novo, se houve comprovante, que erro reportar.
-- **`document`** — a língua fiscal do país. Cada um manda o que existe no seu regime, com os nomes
-  do seu órgão, e **nada mais**.
+- **O envelope** — idêntico em todos os países e para todos os provedores. É o que o FIRE opera:
+  se deve reenviar, se há comprovante, que erro reportar.
+- **`document`** — a língua do órgão. Suas chaves não são fixadas pelo FIRE: a conta as define
+  para o vendor, e o FIRE valida a sua resposta contra essa lista.
 
 ```json
 {
@@ -715,7 +775,7 @@ A resposta tem **duas partes com regras distintas**:
   "issuedAt": "2026-08-12T16:55:29Z",
   "documentNumber": "001-020-000000123",
 
-  "document": { "…": "o bloco do SEU país — ver 5.2" },
+  "document": { "…": "os campos que a conta configurou para o seu vendor — veja 5.2" },
 
   "graphic": { "qr": "https://…" },
 
@@ -725,29 +785,30 @@ A resposta tem **duas partes com regras distintas**:
 }
 ```
 
-Tudo o que está acima é igual para qualquer país. **`document` é a única coisa que muda**, e por
-isso aqui vai elidido: o seu conteúdo está em [5.2](#52-document--o-documento-numerado), com uma
-seção por país. Se você está implementando o Equador, o bloco que lhe cabe é o do Equador e nenhum
-outro.
+Tudo acima é igual para qualquer país. **`document` é a única coisa que muda**, e por isso aqui
+vai elidido: como é definido e como o FIRE o valida está em
+[5.2](#5-2-document-—-o-documento-numerado).
 
 ### `documentNumber` — o número visível
 
-**O número do comprovante tal como vai impresso, já montado.** É o que o FIRE guarda no pedido,
-imprime no ticket e publica nos eventos. Vai na **raiz** da resposta, com o mesmo nome e no mesmo
-lugar que no [callback de resultado](/pt/api-reference/fiscal-callback): as duas entradas declaram o
-número igual, e `document` fica como o bloco do seu país.
+**O número do comprovante tal como é impresso, já montado.** É o número que o FIRE guarda no
+pedido, imprime no ticket e publica nos eventos. Vai na **raiz** da resposta, com o mesmo nome e
+no mesmo lugar que no [callback de resultado](/pt/api-reference/fiscal-callback): as duas
+entradas declaram o número do mesmo jeito, e `document` fica como o bloco do órgão.
 
-| País | `documentNumber` na raiz |
-|---|---|
-| Argentina | **Obrigatório.** Sem ele a numeração é rejeitada: o FIRE não procura o número dentro de `document` |
-| Equador, Colômbia | **Envie.** Por enquanto, se faltar, o FIRE usa `document.numeroComprobante`. Esse fallback é temporário e será retirado quando todas as integrações enviarem a raiz |
+**É obrigatório, em todos os países.** Sem ele a numeração não é aceita: o FIRE não procura o
+número dentro de `document`.
 
-Se você enviar os dois e eles não coincidirem, **vale o da raiz**.
+<Note>
+  **Só v1.** Enquanto Equador e Colômbia continuarem no v1, mantêm um fallback temporário: se
+  faltar o campo da raiz, o FIRE usa `document.numeroComprobante`, e se vierem os dois e forem
+  diferentes, vale o da raiz. O v2 não tem fallback.
+</Note>
 
 <Info>
-  **`country` trafega mesmo estando na rota.** Não é redundância: o FIRE compara `country` e
-  `orderCode` com o que pediu e **descarta a resposta se não coincidirem**. É o que evita imprimir
-  o documento de outra venda quando há um cruzamento de respostas ou um proxy com cache.
+  **Devolva `country` e `orderCode` como eco.** Não é redundância: o FIRE os compara com o que
+  pediu e **não aceita a resposta se não coincidirem**. É o que evita imprimir o documento de outra
+  venda diante de uma resposta cruzada ou de um proxy com cache.
 </Info>
 
 ### 5.1 `status`
@@ -784,183 +845,254 @@ Em particular:
 
 ### 5.2 `document` — o documento numerado
 
-**Aqui se fala a língua fiscal do país.** É o único bloco da resposta que muda entre países, e muda
-inteiro: os nomes são os do órgão, não uma tradução nossa.
+**Aqui se fala a língua do órgão**, e é o único bloco da resposta que muda entre países e entre
+provedores. O FIRE não fixa suas chaves: **a conta as define para o vendor**, na tela de
+**Faturamento**, e o FIRE valida a sua resposta contra essa lista.
 
-Um país manda **o que existe no seu regime e nada mais**. Um campo que não se aplica não trafega em
-`null`: simplesmente não está.
+Um país envia o que existe no seu regime e nada mais, com os nomes do órgão — não uma tradução
+dos nossos. Um campo que não se aplica não trafega como `null`: simplesmente não está.
 
-<Tabs>
-  <Tab title="Equador (EC) — SRI">
-    ```json
-    "document": {
-      "numeroComprobante": "001-020-000000123",
-      "claveAcceso": "1208202601179141513200110010200000001231234567813",
-      "establecimiento": "001",
-      "puntoEmision": "020",
-      "secuencial": "000000123",
-      "ambiente": "2"
-    }
-    ```
+#### O que a conta define
 
-    | Campo | Regra |
-    |---|---|
-    | `numeroComprobante` | Obrigatório. O número **visível**, já montado: `estab-ptoEmi-sequencial` |
-    | `claveAcceso` | Obrigatório. **49 dígitos** exatos |
-    | `establecimiento` | Obrigatório. 3 dígitos |
-    | `puntoEmision` | Obrigatório. 3 dígitos — o ponto de emissão a partir do qual se faturou |
-    | `secuencial` | Obrigatório. 9 dígitos |
-    | `ambiente` | Obrigatório. `"1"` homologação · `"2"` produção |
+Cada campo da lista tem:
 
-    <Warning>
-      **O número visível é você quem monta, já pronto para imprimir.**
+| Atributo | O que é |
+|---|---|
+| Chave | O nome dentro de `document`. Um campo dentro de um grupo se escreve com ponto: `rango.prefijo` |
+| Tipo | `text` (texto), `number` (número) ou `boolean` (booleano) |
+| Tamanho | Opcional, **só texto**: a quantidade exata de caracteres (44 para a chave de acesso do Brasil, por exemplo) |
+| Obrigatório na Numeração | Se tem que vir na resposta de numeração — este endpoint |
+| Obrigatório no Callback | Se tem que vir no `document` do [callback de resultado](#8-o-callback-de-resultado) |
 
-      Quinze dígitos em três trechos separados por hífen —`establecimiento(3)`, `puntoEmision(3)`,
-      `secuencial(9)`— conforme o **art. 18 do Reglamento de Comprobantes de Venta**.
+É **uma única lista para as duas entradas**: cada campo diz onde é exigido. Peça a lista à conta
+antes de implementar; junto com os campos ela guarda valores de exemplo que mostram o que se
+espera.
 
-      Antes era o FIRE que o compunha com as três peças. Foi movido para cá de propósito: **o
-      formato é regra do regime, não apresentação**, e quem está certificado perante o SRI é você.
-      Se o Regulamento mudar a convenção, muda do seu lado sem que o FIRE faça deploy.
+#### Como o FIRE o valida
 
-      Há ainda uma razão concreta: o Regulamento **permite omitir os zeros à esquerda** do
-      sequencial. `001-020-123` pode ser tão legal quanto `001-020-000000123`. Montando-o nós,
-      estaríamos escolhendo uma variante em seu nome. Mande o que você emitiu — **o FIRE o imprime
-      tal como veio, sem reformatar**.
-    </Warning>
+Em cada numeração:
 
-    <Note>
-      **As três peças continuam trafegando igual**, como o SRI as nomeia e sem concatená-las numa
-      `serie` de 6 dígitos: elas servem para conciliar, não para compor o número.
+- Um campo **obrigatório na Numeração** ausente ou `null` → a resposta não é aceita.
+- Um campo declarado que chega com **outro tipo** → não é aceito. `"1"` não é um número.
+- Um texto com **tamanho** declarado que não o cumpre → não é aceito.
+- **Uma chave que não está na lista → é aceita e guardada como veio.** `document` é seu.
+- Um obrigatório dentro de um grupo só é exigido se o grupo veio.
+- Uma resposta **sem `document`** —um cancelamento no Brasil, por exemplo— não é julgada contra a
+  lista: não há bloco para validar.
+- Um vendor **sem campos configurados** → `document` livre.
 
-      O `puntoEmision` que você devolver é o que ficou emitido, que pode não ser o que foi pedido em
-      `device.uid` através do seu catálogo. O que vale é sempre o que volta, nunca o que foi
-      mandado.
-    </Note>
+O FIRE não interpreta nem converte os valores: guarda `document` **exatamente como chegou** e o
+publica no pedido como `countryData` (veja [O que chega ao integrador](/pt/fiscal-providers/in-events)).
+Se um campo chega como número, continua número.
 
-    <Warning>
-      **`ambiente` não é informativo.** O FIRE o compara com o ambiente configurado para o vendor e
-      **corta se não coincidirem**. É o que pega um provedor emitindo contra o ambiente de
-      homologação do SRI enquanto a operação acredita estar em produção — sem essa verificação as
-      vendas saem com chaves de acesso que o órgão não reconhece, e isso se descobre quando um
-      cliente reclama a sua nota.
-    </Warning>
-  </Tab>
+<Warning>
+  **Uma resposta que não cumpre a lista não conta como numerada.** O FIRE a trata como qualquer
+  `2xx` que não consegue interpretar: registra como `PENDING` com `PROVIDER_CONTRACT_VIOLATION` e a
+  venda fica sem número fiscal —o ponto de venda imprime um ticket provisório se o vendor estiver
+  configurado para continuar a venda— até que a numeração seja retomada com o mesmo `orderCode`.
 
-  <Tab title="Colômbia (CO) — DIAN">
-    ```json
-    "document": {
-      "numeroComprobante": "SETP990000001",
-      "cufe": "a2b4c6d8e0f2…  ← 96 caracteres hexadecimais",
-      "prefijo": "SETP",
-      "numeroDian": "990000001",
-      "qrCode": "https://catalogo-vpfe.dian.gov.co/document/searchqr?documentkey=a2b4...",
-      "ambiente": "1"
-    }
-    ```
+  O motivo registrado nomeia cada chave —`document.cae: is required and missing`,
+  `document.chaveAcesso: must be 44 characters long`—, assim quem o lê sabe o que falta sem abrir
+  um chamado.
 
-    | Campo | Regra |
-    |---|---|
-    | `numeroComprobante` | Obrigatório. O número **visível**, já montado e tal como vai impresso. O FIRE não o compõe |
-    | `cufe` | Obrigatório. O **CUFE** que você calculou: SHA-384 → **96 caracteres hexadecimais** |
-    | `prefijo` | Obrigatório. Prefixo da faixa de numeração autorizada |
-    | `numeroDian` | Obrigatório. Somente o consecutivo, sem o prefixo |
-    | `qrCode` | Obrigatório. A URL do catálogo da DIAN que se imprime como QR. **A Colômbia não manda `graphic`** |
-    | `ambiente` | Obrigatório. `"1"` produção · `"2"` homologação |
+  É `PENDING` e não uma falha porque você respondeu: pode ter consumido um sequencial. Por isso o
+  reenvio tem que devolver o mesmo documento com `reused: true`, não numerar outro.
+</Warning>
 
-    <Warning>
-      **Atenção ao `ambiente`: na Colômbia é ao contrário do Equador.** A DIAN usa `1` para produção
-      e `2` para homologação; o SRI usa `1` para homologação e `2` para produção. Mande o código do
-      **seu** órgão, sem normalizar — o FIRE já sabe como cada país o lê, e é exatamente por isso
-      que o bloco `document` é do país e não um modelo comum.
-    </Warning>
+#### Exemplos de campos que uma conta configuraria
 
-    <Note>
-      **O CUFE é você quem calcula, inteiro.** É um hash SHA-384 sobre uma string que concatena
-      valores, datas, identificações e a chave técnica, na ordem que o Anexo Técnico da DIAN fixa.
+**São ilustrativos.** A lista é da conta e depende do vendor: a sua pode ter outros campos, outros
+tipos ou outras exigências.
 
-      O FIRE **não monta essa string nem a aplica no hash**: manda os dados —valores em `totals`,
-      adquirente em `client`— e você aplica a regra. É o mesmo critério do `numeroComprobante`: quem
-      está certificado perante o órgão é quem conhece o algoritmo, e se o Anexo mudar, muda do seu
-      lado sem que o FIRE faça deploy.
+| País | Chave | Tipo | Tamanho | Nota |
+|---|---|---|---|---|
+| Equador (SRI) | `claveAcceso` | texto | 49 | Chave de acesso |
+| Colômbia (DIAN) | `cufe` | texto | | Hash SHA-384 em hexadecimal |
+| Brasil (SEFAZ) | `chaveAcesso` | texto | 44 | Chave de acesso |
+| Brasil (SEFAZ) | `protocolo` | texto | | Chega com a autorização: seria obrigatório no Callback, não na Numeração |
+| Argentina (ARCA) | `cae` | texto | 14 | |
+| Argentina (ARCA) | `puntoVenta` | número | | |
+| Chile (SII) | `folio` | número | | |
+| Chile (SII) | `tipoDte` | número | | `39` boleta, `33` factura |
+| Chile (SII) | `ted` | texto | | O selo eletrônico |
+| Chile (SII) | `trackId` | texto | | Chega depois do envio ao órgão: é usado no callback |
 
-      A **chave técnica** também não trafega na requisição: a DIAN a entrega junto com a faixa de
-      numeração autorizada, então ela vive do seu lado assim como o estabelecimento no Equador.
-    </Note>
+Uma resposta que cumpre uma lista da Argentina como a de cima:
 
-    <Warning>
-      **Consumidor final: o `222222222222` é você quem coloca.**
+```json
+"documentNumber": "00001-00012345",
+"document": {
+  "cae": "74256178925412",
+  "fechaVtoCae": "2026-05-31",
+  "puntoVenta": 1,
+  "numeroComprobante": 12345,
+  "tipoComprobante": 1
+},
+"graphic": { "qr": "https://www.afip.gob.ar/fe/qr/?p=eyJ2ZXIiOjF9…" }
+```
 
-      Quando a venda não identifica o comprador, `client` chega com `FINAL_CONSUMER` e o número em
-      zeros — o fato do negócio, sem traduzir. Resolvê-lo para o NIT genérico `222222222222` com o
-      nome "Consumidor final" é **regra da DIAN** (Resolución 000042 de 2020) e entra no hash do
-      CUFE como `NumAdq`. Ver [3.5](#35-client-e-totals).
+`cae` e `puntoVenta` são validados contra a lista. `fechaVtoCae`, `numeroComprobante` e
+`tipoComprobante` não estão nela: são aceitos e guardados como vieram, números incluídos.
 
-      O FIRE não o traduz de propósito: o mesmo critério do número do comprovante e do CUFE. O que é
-      do regime é resolvido por quem está certificado perante o órgão.
+E uma do Chile. O selo vai também em `graphic.ted`, que é o que se imprime:
 
-      Não é um caso de borda: na operação real de restaurantes é a maioria das vendas.
-    </Warning>
-  </Tab>
+```json
+"documentNumber": "12345",
+"document": {
+  "folio": 12345,
+  "tipoDte": 39,
+  "ted": "<TED version=\"1.0\">…</TED>"
+},
+"graphic": { "ted": "<TED version=\"1.0\">…</TED>" }
+```
 
-  <Tab title="Argentina (AR) — ARCA">
-    ```json
-    "documentNumber": "00001-00012345",
-    "document": {
-      "cae": "74256178925412",
-      "caea": "74256178925412",
-      "fechaVtoCae": "2026-05-31",
-      "puntoVenta": 1,
-      "numeroComprobante": 12345,
-      "tipoComprobante": 1,
-      "nroTransaccion": "2610271418499045001"
-    },
-    "graphic": { "qr": "https://www.afip.gob.ar/fe/qr/?p=eyJ2ZXIiOjF9…" }
-    ```
+#### Por que chave-valor e não um modelo comum
 
-    **Na Argentina, `document` é seu.** O FIRE não o valida, não exige chaves e não converte
-    tipos: guarda-o **tal como chega** e o publica no pedido e nos eventos. Se `puntoVenta` chega
-    como número, continua sendo número.
+Foi avaliado e descartado um bloco plano com nomes por papel —`accessKey`, `sequential`,
+`controlNumber`—. O custo não era um campo nulo: era que **cada país novo somava um campo que
+todos os outros carregariam vazio para sempre**, e que o mesmo identificador tinha dois nomes
+conforme entrasse pela numeração ou pelo callback.
 
-    O que o FIRE precisa para operar trafega na **raiz**:
-
-    | Campo | Regra |
-    |---|---|
-    | `documentNumber` | **Obrigatório.** O número visível, já montado e tal como vai impresso — por exemplo `00001-00012345` (ponto de venda e número). O FIRE o imprime e o guarda no pedido sem reformatá-lo |
-    | `issuedAt`, `authorizationMode` | Como em todos os países |
-    | `graphic.qr` | O QR da ARCA, já montado |
-
-    <Note>
-      **O `documentNumber` também é a chave do cancelamento.** Para cancelar, o FIRE procura a
-      fatura da venda por esse número. Por isso é obrigatório: sem ele, uma nota de crédito não
-      teria o que referenciar.
-    </Note>
-
-    A Argentina **não envia `ambiente`**, então o FIRE não o compara com o ambiente do vendor.
-  </Tab>
-</Tabs>
-
-#### Por que o bloco é do país e não um modelo comum
-
-Avaliou-se um bloco plano com nomes por papel —`accessKey`, `sequential`, `controlNumber`— e ele foi
-descartado. O custo não era um campo nulo: era que **cada país novo acrescentava um campo que todos
-os demais carregariam vazio para sempre**, e que o mesmo identificador teria dois nomes conforme
-entrasse pelo prekey ou pelo callback.
-
-Este é, além disso, o mesmo mecanismo que o callback de resultado já usa, validando por país sobre o
-`countryCode` da raiz. **Um único padrão nas duas direções.**
+Um bloco fixo por país, escrito pelo FIRE —o contrato v1— resolvia isso, mas cada país novo, e
+cada provedor com outra forma, tinha que esperar um deploy do FIRE. Com a lista na conta, um país
+ou um provedor novo é configuração, e **a mesma lista valida as duas direções**: numeração e
+callback.
 
 #### O que `document` NÃO leva
 
-**Não leva `documentType`.** Com que instrumento fiscal a operação se materializa —uma nota de
-crédito no Equador, um evento de cancelamento no Brasil— é assunto do país e do provedor. O que foi
-pedido já é dito pelo `status`.
+**Não leva `documentType`.** Com qual instrumento fiscal a operação se materializa —uma nota de
+crédito no Equador, um evento de cancelamento no Brasil— é assunto do país e do provedor. O que
+foi pedido já é dito por `status`.
 
 **Não leva o que o órgão atribui ao autorizar** — o `numeroAutorizacion` do SRI, o `protocolo` da
-SEFAZ. Isso chega pelo callback; declará-lo aqui o condena a vir sempre em `null`.
+SEFAZ. Isso chega pelo callback; declará-lo aqui o condena a vir sempre `null`.
 
 **Não leva `authorizationMode`, `issuedAt` nem `documentNumber`.** São comuns a todos os países e
-vivem na raiz da resposta. Equador e Colômbia continuam enviando `numeroComprobante` dentro do seu
-bloco; o que vale é o `documentNumber` da raiz.
+vivem na raiz da resposta.
+
+**Não precisa de `ambiente`.** No v2 o ambiente é declarado pelo [healthcheck](#2-2-healthcheck).
+Se você o enviar mesmo assim, é guardado como qualquer outra chave.
+
+#### Contrato v1 (congelado): o `document` fixo do Equador e da Colômbia
+
+<Accordion title="Para os provedores que continuam no v1 — as chaves que o FIRE exige em cada país" icon="snowflake">
+  No v1, `document` não é configurado: o FIRE o valida contra estas chaves fixas. Elas ficam aqui
+  para os provedores do Equador e da Colômbia até que [migrem](#9-migrar-de-v1-para-v2). Também são
+  um bom ponto de partida para a lista que a conta vai configurar no v2.
+
+  <Tabs>
+    <Tab title="Equador (EC) — SRI">
+      ```json
+      "document": {
+        "numeroComprobante": "001-020-000000123",
+        "claveAcceso": "1208202601179141513200110010200000001231234567813",
+        "establecimiento": "001",
+        "puntoEmision": "020",
+        "secuencial": "000000123",
+        "ambiente": "2"
+      }
+      ```
+
+      | Campo | Regra |
+      |---|---|
+      | `numeroComprobante` | Obrigatório. O número **visível**, já montado: `estab-ptoEmi-sequencial` |
+      | `claveAcceso` | Obrigatório. **49 dígitos** exatos |
+      | `establecimiento` | Obrigatório. 3 dígitos |
+      | `puntoEmision` | Obrigatório. 3 dígitos — o ponto de emissão a partir do qual se faturou |
+      | `secuencial` | Obrigatório. 9 dígitos |
+      | `ambiente` | Obrigatório. `"1"` homologação · `"2"` produção |
+
+      <Warning>
+        **O número visível é você quem monta, já pronto para imprimir.**
+
+        Quinze dígitos em três trechos separados por hífen —`establecimiento(3)`, `puntoEmision(3)`,
+        `secuencial(9)`— conforme o **art. 18 do Reglamento de Comprobantes de Venta**.
+
+        Antes era o FIRE que o compunha com as três peças. Foi movido para cá de propósito: **o
+        formato é regra do regime, não apresentação**, e quem está certificado perante o SRI é você.
+        Se o Regulamento mudar a convenção, muda do seu lado sem que o FIRE faça deploy.
+
+        Há ainda uma razão concreta: o Regulamento **permite omitir os zeros à esquerda** do
+        sequencial. `001-020-123` pode ser tão legal quanto `001-020-000000123`. Montando-o nós,
+        estaríamos escolhendo uma variante em seu nome. Mande o que você emitiu — **o FIRE o imprime
+        tal como veio, sem reformatar**.
+      </Warning>
+
+      <Note>
+        **As três peças continuam trafegando igual**, como o SRI as nomeia e sem concatená-las numa
+        `serie` de 6 dígitos: elas servem para conciliar, não para compor o número.
+
+        O `puntoEmision` que você devolver é o que ficou emitido, que pode não ser o que foi pedido em
+        `device.uid` através do seu catálogo. O que vale é sempre o que volta, nunca o que foi
+        mandado.
+      </Note>
+
+      <Warning>
+        **`ambiente` não é informativo.** O FIRE o compara com o ambiente configurado para o vendor
+        e **registra um erro se não coincidirem**. Não interrompe a numeração —o documento já
+        existe perante o órgão, e escondê-lo seria pior—, mas é o que pega um provedor emitindo
+        contra o ambiente de homologação do SRI enquanto a operação acredita estar em produção,
+        no mesmo dia e não quando um cliente reclama a sua nota.
+      </Warning>
+    </Tab>
+
+    <Tab title="Colômbia (CO) — DIAN">
+      ```json
+      "document": {
+        "numeroComprobante": "SETP990000001",
+        "cufe": "a2b4c6d8e0f2…  ← 96 caracteres hexadecimais",
+        "prefijo": "SETP",
+        "numeroDian": "990000001",
+        "qrCode": "https://catalogo-vpfe.dian.gov.co/document/searchqr?documentkey=a2b4...",
+        "ambiente": "1"
+      }
+      ```
+
+      | Campo | Regra |
+      |---|---|
+      | `numeroComprobante` | Obrigatório. O número **visível**, já montado e tal como vai impresso. O FIRE não o compõe |
+      | `cufe` | Obrigatório. O **CUFE** que você calculou: SHA-384 → **96 caracteres hexadecimais** |
+      | `prefijo` | Obrigatório. Prefixo da faixa de numeração autorizada |
+      | `numeroDian` | Obrigatório. Somente o consecutivo, sem o prefixo |
+      | `qrCode` | Obrigatório. A URL do catálogo da DIAN que se imprime como QR. **A Colômbia não manda `graphic`** |
+      | `ambiente` | Obrigatório. `"1"` produção · `"2"` homologação |
+
+      <Warning>
+        **Atenção ao `ambiente`: na Colômbia é ao contrário do Equador.** A DIAN usa `1` para produção
+        e `2` para homologação; o SRI usa `1` para homologação e `2` para produção. Mande o código do
+        **seu** órgão, sem normalizar — o FIRE já sabe como cada país o lê, e é exatamente por isso
+        que o bloco `document` é do país e não um modelo comum.
+      </Warning>
+
+      <Note>
+        **O CUFE é você quem calcula, inteiro.** É um hash SHA-384 sobre uma string que concatena
+        valores, datas, identificações e a chave técnica, na ordem que o Anexo Técnico da DIAN fixa.
+
+        O FIRE **não monta essa string nem a aplica no hash**: manda os dados —valores em `totals`,
+        adquirente em `client`— e você aplica a regra. É o mesmo critério do `numeroComprobante`: quem
+        está certificado perante o órgão é quem conhece o algoritmo, e se o Anexo mudar, muda do seu
+        lado sem que o FIRE faça deploy.
+
+        A **chave técnica** também não trafega na requisição: a DIAN a entrega junto com a faixa de
+        numeração autorizada, então ela vive do seu lado assim como o estabelecimento no Equador.
+      </Note>
+
+      <Warning>
+        **Consumidor final: o `222222222222` é você quem coloca.**
+
+        Quando a venda não identifica o comprador, `client` chega com `FINAL_CONSUMER` e o número em
+        zeros — o fato do negócio, sem traduzir. Resolvê-lo para o NIT genérico `222222222222` com o
+        nome "Consumidor final" é **regra da DIAN** (Resolución 000042 de 2020) e entra no hash do
+        CUFE como `NumAdq`. Ver [3.5](#3-5-client-e-totals-—-o-que-vem-da-venda).
+
+        O FIRE não o traduz de propósito: o mesmo critério do número do comprovante e do CUFE. O que é
+        do regime é resolvido por quem está certificado perante o órgão.
+
+        Não é um caso de borda: na operação real de restaurantes é a maioria das vendas.
+      </Warning>
+    </Tab>
+  </Tabs>
+</Accordion>
 
 ### 5.3 `graphic` — o que é imprimível
 
@@ -1015,7 +1147,7 @@ A diferença é se o campo tem forma acordada ou não.
 #### `provider` — identidade, com forma
 
 ```json
-"provider": { "name": "hio.fiscalization", "version": "2026.08.1", "reference": "HIO-91f3c2" }
+"provider": { "name": "acme.fiscal", "version": "2026.08.1", "reference": "ACME-91f3c2" }
 ```
 
 | Campo | Tipo | Obrigatório | O que colocar |
@@ -1125,7 +1257,7 @@ O corpo que o framework monta sozinho não basta:
 ```jsonc
 // ❌ Isto não cumpre o contrato
 {
-  "path": "/api/v1/fiscal/co/prekeys",
+  "path": "/api/v2/fiscal/prekeys",
   "error": "Internal Server Error",
   "status": 500,
   "timestamp": "2026-09-10T14:32:42.418Z"
@@ -1189,35 +1321,71 @@ sob o contribuinte errado não se conserta com um deploy.
 se o seu regime os usa, vão dentro de `document`.
 
 **O contrato é versionado.** Uma mudança quebrante requer uma versão nova do endpoint e uma janela de
-convivência; não se muda o significado de um campo existente.
+convivência; não se muda o significado de um campo existente. Foi assim que o v2 chegou: rotas
+novas sob `/api/v2/`, enquanto o v1 continua funcionando para os provedores que o usam até
+migrarem.
 
 ---
 
 ## 8. O callback de resultado
 
-O callback de resultado segue como está. É correlacionado por **`orderCode` + `operation`**, com o
-tenant derivado da API key com que se autentica. Deve incluir a operação: sem ela, uma nota e o seu
-cancelamento sobre o mesmo pedido são indistinguíveis.
+**Não muda para o provedor**: mesmo endpoint (`POST /api/v1/webhooks/fiscal/callback`), mesmo
+body, mesma API key. A referência completa está na página do
+[callback fiscal](/pt/api-reference/fiscal-callback); aqui, só como ele se encaixa com a numeração.
 
-Devolver identificadores adicionais no callback é opcional e bem-vindo, mas não obrigatório.
+- **Aceita quatro `eventType`**: `fiscal_graphic`, `authorized`, `rejected` e `cancelled`.
+  `denied` e `error` não são mais aceitos: uma rejeição do órgão é `rejected` com o `failure.code`
+  e o `failure.message` do órgão, e um erro técnico é `rejected` com `failure.scope: "TECHNICAL"`.
+- **Seu `document` é validado contra a mesma lista da numeração**, com os campos que a conta marca
+  como *obrigatório no Callback*. Se faltar um, ou um tipo ou um tamanho não bater, o callback
+  responde `400` `VALIDATION_ERROR`, com o caminho `document.<chave>` em `details`. As chaves que
+  não estão na lista são aceitas e guardadas. Um vendor sem campos configurados recebe `document`
+  livre.
+- **O canônico vai na raiz**, como na numeração: `documentNumber`, `graphic` e o resto não são
+  deduzidos de `document`.
+- **`country` aceita qualquer código ISO 3166-1 alfa-2.**
 
 <Note>
-  **Use os mesmos nomes da numeração.** O callback da Colômbia declara `cufe`, `prefijo`,
-  `numeroDian`, `numeroComprobante`, `qrCode` e `ambiente` — exatamente os de
-  [5.2](#52-document--o-documento-numerado). É o mesmo documento contado duas vezes, e se os nomes
-  divergirem, conciliar os dois caminhos deixa de ser comparar campos e passa a ser traduzir, que é
-  onde os erros se infiltram.
-
-  O mesmo vale para o número: **`documentNumber` vai na raiz nas duas entradas.** Na Argentina, o
-  callback traz o mesmo `document` que a numeração.
+  **Use os mesmos nomes da numeração.** É o mesmo documento contado duas vezes —e a mesma lista
+  valida os dois—: se os nomes divergirem, conciliar os dois caminhos deixa de ser comparar campos
+  e passa a ser traduzir, que é onde os erros se infiltram.
 </Note>
 
-<Warning>
-  **O callback não é rejeitado por um campo que falte.** Quando ele chega, o documento **já existe
-  perante o órgão**: devolver um `400` não o desfaz, só nos deixa sem saber de uma nota autorizada —
-  e esse aviso não volta.
+<Info>
+  Mudanças na lista no backoffice levam até 60 segundos para valer no callback.
+</Info>
 
-  Por isso os campos novos entram sempre **opcionais** e o que você mandar a mais é preservado. É o
-  contrário da numeração, que valida estrito: ali o dado acabou de ser calculado e ainda não se
-  imprimiu nada. A assimetria é deliberada, e depende de onde o erro dói.
-</Warning>
+---
+
+## 9. Migrar de v1 para v2
+
+Para os provedores do **Equador e da Colômbia**, que continuam no v1. Qualquer outro país
+—Argentina incluída— já numera pelo v2, e um provedor novo implementa o v2 diretamente.
+
+### O que muda
+
+| | v1 (congelado) | v2 |
+|---|---|---|
+| Rota de numeração | `POST {baseUrl}/api/v1/fiscal/{cc}/prekeys`, uma por país | `POST {baseUrl}/api/v2/fiscal/prekeys`, uma para todos; o país vai em `country` do body |
+| Healthcheck | Não existe: o teste envia à rota de numeração um body só com `country` e lê a rejeição | `GET {baseUrl}/api/v2/fiscal/health` |
+| `document` | Chaves fixas por país, definidas pelo FIRE | Chave-valor, validado contra os campos que a conta configura para o vendor |
+| `documentNumber` na raiz | Fallback temporário em `document.numeroComprobante` | Obrigatório, sem fallback |
+| Ambiente | O FIRE lê `document.ambiente` em cada numeração | Declarado uma vez, em `environment` do healthcheck |
+
+### O que não muda
+
+A requisição —mesmos campos, mesma ordem; `country` já ia no body—, a autenticação
+(`x-api-key` mais os headers adicionais), a idempotência por `country + orderCode + operation`, o
+envelope da resposta (`status`, `documentNumber`, `authorizationMode`, `issuedAt`, `graphic`,
+`failure`, `provider`, `metadata`), a resposta de erro e o callback de resultado.
+
+### Como se faz
+
+1. **Implemente as duas rotas v2** ao lado do v1. O v1 continua respondendo até a troca.
+2. **Combine com a conta a lista de campos de `document`.** Para continuar devolvendo exatamente o
+   que você devolve hoje, as chaves v1 do seu país (em [5.2](#5-2-document-—-o-documento-numerado))
+   são o ponto de partida.
+3. **A conta escolhe v2 para o vendor** na tela de **Faturamento** e testa a conexão: esse teste
+   agora vai para o seu healthcheck.
+4. A partir daí, a numeração vai para `/api/v2/fiscal/prekeys`. Enquanto o v1 existir, voltar é
+   escolher v1 de novo.

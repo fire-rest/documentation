@@ -7,12 +7,18 @@ Nada disso é inventado: são chamadas reais entre o FIRE e um provedor fiscal e
 funcionamento, com os identificadores trocados. Elas servem para contrastar uma
 implementação com algo que já funciona, em vez de com uma descrição.
 
+<Note>
+  **As capturas do Equador e da Colômbia são do contrato v1**: rota por país e um `document`
+  fixado pelo FIRE. Esses provedores continuam no v1. No v2 o body da requisição é o mesmo; o que
+  muda está em [A mesma venda no contrato v2](#a-mesma-venda-no-contrato-v2).
+</Note>
+
 ## Numerar uma venda
 
 A requisição é **a mesma para os dois países** —mesmos campos, mesma ordem—; o que muda é o
 que cada provedor usa e o que devolve em `document`. Os corpos abaixo estão reduzidos ao que
 é preciso para ler o exemplo; a requisição completa, campo a campo, está no
-[contrato](/pt/fiscal-providers/contract#3-request).
+[contrato](/pt/fiscal-providers/contract#3-requisição).
 
 <Tabs>
   <Tab title="Equador (EC) — SRI">
@@ -90,7 +96,7 @@ que cada provedor usa e o que devolve em `document`. Os corpos abaixo estão red
         "qr": "1308202601000000000000110050040000000521234567811"
       },
       "failure": null,
-      "provider": { "name": "hio.fiscalization", "version": "dev" },
+      "provider": { "name": "acme.fiscal", "version": "dev" },
       "metadata": { "externalDeviceId": "1", "externalStoreCode": "K004" }
     }
     ```
@@ -192,7 +198,7 @@ que cada provedor usa e o que devolve em `document`. Os corpos abaixo estão red
       },
       "graphic": null,
       "failure": null,
-      "provider": { "name": "hio.fiscalization", "version": "dev" },
+      "provider": { "name": "acme.fiscal", "version": "dev" },
       "metadata": { "externalStoreCode": "K039" }
     }
     ```
@@ -219,6 +225,72 @@ E duas coisas comuns aos dois países:
 - **`status: "INVOICED"`**, não `"PENDING"`. Recém-numerado, o documento está sempre pendente
   de autorização — é a condição normal, não um estado a informar.
 
+## A mesma venda no contrato v2
+
+**Esta seção não é uma captura**: é a venda do Equador acima, reconstruída para mostrar o que muda no v2. O body que o FIRE envia é o mesmo; só muda a rota.
+
+```json
+POST {baseUrl}/api/v2/fiscal/prekeys
+x-api-key: ••••
+
+{
+  "country": "EC",
+  "operation": "INVOICE",
+  "orderCode": "E2E-NUM-B-1786636044723",
+  "…": "o mesmo body do v1"
+}
+```
+
+Suponha que a conta configurou, para esse vendor, `claveAcceso` como texto de 49 caracteres, obrigatório na Numeração. Uma resposta que o cumpre:
+
+```json
+HTTP 200
+
+{
+  "status": "INVOICED",
+  "country": "EC",
+  "orderCode": "E2E-NUM-B-1786636044723",
+  "reused": false,
+  "retryable": false,
+  "authorizationMode": "ONLINE",
+  "issuedAt": "2026-08-13T15:47:26.057337855Z",
+  "documentNumber": "005-004-000000052",
+  "document": {
+    "numeroComprobante": "005-004-000000052",
+    "claveAcceso": "1308202601000000000000110050040000000521234567811",
+    "establecimiento": "005",
+    "puntoEmision": "004",
+    "secuencial": "000000052"
+  },
+  "graphic": {
+    "qr": "1308202601000000000000110050040000000521234567811"
+  },
+  "failure": null,
+  "provider": { "name": "acme.fiscal", "version": "dev" },
+  "metadata": { "externalDeviceId": "1", "externalStoreCode": "K004" }
+}
+```
+
+- **`documentNumber` vai na raiz**, e é obrigatório. No v1, o FIRE recorria a
+  `document.numeroComprobante`; no v2 não há fallback.
+- **`claveAcceso` é validado contra a lista**: presente, texto, 49 caracteres. As outras chaves de
+  `document` não estão na lista, então são aceitas e guardadas como vieram.
+- **Sem `ambiente`.** No v2 o ambiente é declarado uma vez pelo healthcheck
+  (`GET {baseUrl}/api/v2/fiscal/health`), não a cada numeração.
+
+### Quando `document` não cumpre a lista
+
+Se essa mesma resposta chegasse sem `claveAcceso`, ou com 48 caracteres, o FIRE **não a aceita**.
+Não há resposta de erro para mostrar —você respondeu `200`—: a numeração fica `PENDING` com
+`PROVIDER_CONTRACT_VIOLATION`, e o motivo registrado nomeia a chave:
+
+```
+document.claveAcceso: must be 49 characters long
+```
+
+É `PENDING` e não `FAILED_FINAL` porque você respondeu: pode ter consumido um sequencial. O
+reenvio chega com o mesmo `orderCode`, e tem que devolver o mesmo documento com `reused: true`.
+
 ## Quando falha
 
 ### A mesma requisição, com a loja fora do catálogo do provedor
@@ -238,7 +310,7 @@ HTTP 422
   },
   "document": null,
   "graphic": null,
-  "provider": { "name": "hio.fiscalization", "version": "" }
+  "provider": { "name": "acme.fiscal", "version": "" }
 }
 ```
 
@@ -276,7 +348,7 @@ HTTP 500
   },
   "document": null,
   "graphic": null,
-  "provider": { "name": "hio.fiscalization", "version": "", "reference": "req-01H8XK3M4P" }
+  "provider": { "name": "acme.fiscal", "version": "", "reference": "req-01H8XK3M4P" }
 }
 ```
 
@@ -312,11 +384,13 @@ provedor não conhece esses estados nem precisa emiti-los:
 | Não-`2xx` com `retryable: false` | `FAILED_FINAL` — não há, e retentar não adianta |
 | Não-`2xx` com `retryable: true` | `FAILED_RETRYABLE` — não há, dá para retentar |
 | **Não respondeu** (timeout, conexão caída) | `PENDING` — **não sabemos se numerou** |
+| **`2xx` que não cumpre o contrato** — `country` ou `orderCode` que não batem, ou um `document` que não cumpre a lista da conta | `PENDING` com `PROVIDER_CONTRACT_VIOLATION` — **você respondeu, então pode ter numerado** |
 
 <Note>
   `PENDING` não pode vir do provedor por definição: dizê-lo implicaria ter
-  respondido. É o estado de "não houve resposta", e é o mais delicado — o provedor pode
-  ter numerado e consumido um sequencial sem que fiquemos sabendo.
+  respondido. É o estado de "não sabemos" —não houve resposta, ou a resposta não pôde ser
+  aceita— e é o mais delicado: o provedor pode ter numerado e consumido um sequencial sem que
+  consigamos lê-lo.
 
   Por isso **a sua deduplicação tem que ser por `orderCode`**: a retentativa chega com o mesmo
   `orderCode` e deve devolver **o mesmo documento** com `reused: true`, em vez de numerar outro.
