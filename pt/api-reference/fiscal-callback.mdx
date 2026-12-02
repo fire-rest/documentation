@@ -1,11 +1,11 @@
 ---
 title: "Callback fiscal"
 api: "POST https://app.fire.rest/api/v1/webhooks/fiscal/callback"
-description: "Endpoint inbound para o qual seu provedor fiscal faz POST quando um documento fiscal muda de estado. Multipaís (BR, CO, EC, CL, AR, VE). Atualiza o estado fiscal do pedido dentro do Fire e dispara order.invoiced / order.reversed para todos os países."
+description: "Endpoint inbound para o qual seu provedor fiscal faz POST quando um documento fiscal muda de estado. Qualquer país. Atualiza o estado fiscal do pedido dentro do Fire e dispara order.invoiced / order.reversed para todos os países."
 authMethod: "bearer"
 ---
 
-Este endpoint é **inbound** — seu provedor fiscal faz POST nele sempre que um documento fiscal é autorizado, rejeitado ou cancelado, ou quando a sua representação gráfica está pronta. É a **API canônica multi-país de fiscal callback** que aceita payloads de BR, CO, EC, CL, AR, VE. O Fire valida o payload, guarda o veredito do ente no pedido e despacha `order.invoiced` / `order.reversed` para seus Integration Flows — para todos os países. O que você envia aqui é o que os consumidores dos eventos leem: veja [Do callback aos eventos](#do-callback-aos-eventos).
+Este endpoint é **inbound** — seu provedor fiscal faz POST nele sempre que um documento fiscal é autorizado, rejeitado ou cancelado, ou quando a sua representação gráfica está pronta. É a **API canônica multi-país de fiscal callback** e aceita qualquer país. O Fire valida o payload, guarda o veredito do ente no pedido e despacha `order.invoiced` / `order.reversed` para seus Integration Flows — para todos os países. O que você envia aqui é o que os consumidores dos eventos leem: veja [Do callback aos eventos](#do-callback-aos-eventos).
 
 <Note>
   **Este endpoint é assíncrono.** O Fire autentica, roda o guard de source-of-truth + tenancy, deduplica, pré-marca o pedido como `processing` e **enfileira** o callback — depois retorna **`202 Accepted`** com um `webhookEventId` (tipicamente em menos de 100&nbsp;ms). A atualização de `fiscal_documents` / `orders.fiscal` acontece um instante depois em um worker em segundo plano (normalmente em ~2&nbsp;segundos). Para ver o resultado do processamento, consulte [`GET /v1/webhooks/events/{webhookEventId}`](#verificar-o-resultado). Problemas corrigíveis pelo cliente (payload inválido, `eventId` errado, tenant errado, uma ação reusando o evento de outra) são rejeitados **sincronamente** com `4xx` **antes** do `202`.
@@ -42,10 +42,14 @@ Este endpoint requer uma **API key com scope `webhooks:fiscal`**, vendor-scoped 
 
 ## Corpo da requisição
 
-O body é um objeto JSON com estes campos top-level. **Tudo o que é canônico vive aqui em cima**; `document` leva SOMENTE o vocabulário do ente do seu país, escolhido por `country` — veja [Documento por país](#documento-por-país) abaixo.
+O body é um objeto JSON com estes campos top-level. **Tudo o que é canônico vive aqui em cima**; `document` leva SOMENTE o vocabulário do seu ente, e os campos que ele deve trazer são os que a conta configurou para o seu vendor — veja [Validação de `document`](#validação-de-document) abaixo.
+
+<Warning>
+  **Mudança — 2026-11-08: `document` é validado contra os campos do seu vendor, não mais por país.** O que `document` deve trazer não é mais um contrato fixo por país: é a lista de campos que a conta configurou para o vendor da sua API key. Mesmo endpoint, mesmo body e mesma API key; um `document` que não cumpre essa lista recebe `400 VALIDATION_ERROR` com o nome do campo.
+</Warning>
 
 <ParamField body="country" type="string" required>
-  Código de país ISO 3166-1 alpha-2. Um de `BR`, `CO`, `EC`, `CL`, `AR`, `VE`. Determina as regras de validação do objeto `document`.
+  Código de país ISO 3166-1 alpha-2 (`BR`, `CO`, `EC`, `AR`…). Qualquer país é aceito. Junto com o vendor da sua API key, escolhe quais campos de `document` configurados pela conta se aplicam — veja [Validação de `document`](#validação-de-document).
 
   **Antes se chamava `countryCode`.**
 </ParamField>
@@ -88,14 +92,14 @@ O body é um objeto JSON com estes campos top-level. **Tudo o que é canônico v
 </ParamField>
 
 <ParamField body="document" type="object">
-  O vocabulário do ente do seu país, e **nada mais**: `claveAcceso`, `cufe`, `chaveAcesso`, `folio`, `cae`… **Obrigatório** quando `eventType` é `authorized`, `cancelled` ou `fiscal_graphic`. Veja [Documento por país](#documento-por-país).
+  O vocabulário do seu ente, e **nada mais**: `claveAcceso`, `cufe`, `chaveAcesso`, `folio`, `cae`… Um objeto JSON. **Obrigatório** quando `eventType` é `authorized`, `cancelled` ou `fiscal_graphic`. Suas chaves são validadas contra os campos que a conta configurou para o seu vendor — veja [Validação de `document`](#validação-de-document).
 
   Os campos comuns —`documentType`, o número, as URLs, os valores, as datas— **não vão aqui dentro**: estão na raiz. Tudo o que vai em `document` chega aos eventos como `authority.countryData`, com os mesmos nomes de chave.
 </ParamField>
 
 ### Campos canônicos (raiz)
 
-Significam a mesma coisa nos seis países, então vivem na **raiz** do payload e não dentro de `document`. É a mesma regra da resposta de numeração fiscal, para que o mesmo fato não seja procurado em duas profundidades distintas segundo por onde entrou.
+Significam a mesma coisa em todos os países, então vivem na **raiz** do payload e não dentro de `document`. É a mesma regra da resposta de numeração fiscal, para que o mesmo fato não seja procurado em duas profundidades distintas segundo por onde entrou.
 
 <ParamField body="documentType" type="string">
   `SALE_INVOICE` ou `CREDIT_NOTE` — o mesmo vocabulário da numeração fiscal. **Obrigatório quando há comprovante** (`authorized` / `cancelled`), e deve corresponder ao evento: `authorized` é um `SALE_INVOICE`, `cancelled` é um `CREDIT_NOTE`. Qualquer outra combinação retorna `400`.
@@ -226,9 +230,36 @@ Como cada regime chama seu documento vai em `docSubtype`, e esse campo é **aber
 
 `authorizedAt`, `cancelledAt`, `authorizationMode` e `provider` são sempre opcionais. Um campo obrigatório enviado como `null` conta como ausente.
 
-## Documento por país
+## Validação de `document`
 
-A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os identificadores do ente desse país** — os campos comuns aos seis vivem na raiz do payload, acima.
+`document` não tem um contrato fixo por país. **A conta decide o que ele deve trazer**, por vendor, em **Configurações → Faturamento**, em **Campos do documento**. Cada campo tem:
+
+| Ajuste | O que faz |
+|---|---|
+| **Campo** | A chave dentro de `document`. Uma chave dentro de um grupo se escreve com ponto: `rango.prefijo` |
+| **Tipo** | Texto, Número ou Booleano |
+| **Tamanho** | Quantidade exata de caracteres. Só para texto; vazio = qualquer tamanho |
+| **Obrigatório em** | **Numeração**, **Callback** ou ambos. Este endpoint só aplica **Callback** |
+
+O Fire pega a lista do vendor vinculado à sua API key, para o `country` do payload, e valida `document` contra ela em cada callback que o traz:
+
+- Um campo obrigatório em **Callback** que falta ou vem `null` → `400`.
+- Um campo configurado que chega com outro tipo → `400`. Um campo do tipo Número leva um número JSON, não uma string: `"numero": 1`, não `"numero": "1"`.
+- Um texto com tamanho configurado que não o cumpre → `400`.
+- Uma chave que **não** está na lista é aceita e guardada tal como chega.
+- Um campo dentro de um grupo só é validado se o grupo veio.
+- **Um vendor sem campos configurados aceita qualquer `document`**, desde que seja um objeto.
+- As mudanças na configuração valem em até **60 segundos**.
+
+O `400` nomeia cada campo em `details[].path` (`["document", "<chave>"]`) e na mensagem:
+
+| Problema | Mensagem |
+|---|---|
+| Obrigatório em Callback, faltando | `document.protocolo is required and missing` |
+| Outro tipo | `document.numero must be a number` (também `must be text`, `must be a boolean`) |
+| Outro tamanho | `document.claveAcceso must be 49 characters long` |
+
+Isso só diz respeito a `document`. Os campos canônicos da raiz —`documentNumber`, datas, valores, `pdfUrl` / `xmlUrl`, `providerDocId`— continuam exigidos por evento, como em [O que é obrigatório, por evento](#o-que-é-obrigatório-por-evento).
 
 <Warning>
   **`document` mudou de conteúdo**
@@ -246,20 +277,27 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
   `documentNumber`, `authorizedAt` e `graphic`.
 </Warning>
 
+### Exemplos por país
+
+<Info>
+  **São exemplos, não contratos.** Cada aba mostra os campos que uma conta costuma configurar para um vendor desse país, e um payload `authorized` completo. O que o seu callback deve trazer é o que a **sua** conta configurou para o **seu** vendor; se faltar algo, o `400` nomeia o campo.
+</Info>
+
 <Tabs>
   <Tab title="Brasil (BR)">
     Documentos fiscais brasileiros (NF-e / NFC-e). Use este código de país ao enviar callbacks do seu provedor fiscal ou de qualquer outro provedor BR.
 
-    Além dos [campos canônicos da raiz](#campos-canônicos-raiz) (`documentType`, `docSubtype`, `documentNumber`, `pdfUrl`, `xmlUrl`, `issuedAt`, etc.), o BR exige estes identificadores específicos:
+    Além dos [campos canônicos da raiz](#campos-canônicos-raiz) (`documentType`, `docSubtype`, `documentNumber`, `pdfUrl`, `xmlUrl`, `issuedAt`, etc.), um vendor do Brasil costuma ser configurado com estes campos:
 
-    | Campo | Tipo | Obrigatório | Notas |
-    |---|---|---|---|
-    | `chaveAcesso` | string | ✓ | Exatamente 44 dígitos — chave de acesso SEFAZ |
-    | `protocolo` | string | ✓ | Protocolo de autorização SEFAZ |
-    | `numero` | int / string | ✓ | Número do documento |
-    | `serie` | int / string \| null | | Série do documento (codificada na chave) |
-    | `modelo` | `55` / `65` \| null | | `55` = NF-e, `65` = NFC-e |
-    | `cStat` | int / string \| null | | Código de status da SEFAZ: `100` autorizado, `135` cancelamento registrado, `865` rejeitado. Chega aos eventos como `authority.countryData.cStat` |
+    | Campo | Tipo | Tamanho | Obrigatório em Callback | Notas |
+    |---|---|---|---|---|
+    | `chaveAcesso` | Texto | 44 | ✓ | Chave de acesso SEFAZ |
+    | `protocolo` | Texto | | ✓ | Protocolo de autorização SEFAZ |
+    | `numero` | Número | | ✓ | Número do documento |
+    | `serie` | Número | | | Série do documento (codificada na chave) |
+    | `modelo` | Número | | | `55` = NF-e, `65` = NFC-e |
+
+    `cStat` (código de status da SEFAZ: `100` autorizado, `135` cancelamento registrado, `865` rejeitado) costuma não estar na lista: como qualquer chave extra, é aceito e chega aos eventos como `authority.countryData.cStat`.
 
     O exemplo abaixo é um payload `authorized` completo: todo campo de raiz que ele mostra é **obrigatório** para esse evento, exceto `provider` e `metadata`, que são opcionais e chegam ao pedido como `authority.providerIdentity` e `authority.providerMetadata` — veja [O que é obrigatório, por evento](#o-que-é-obrigatório-por-evento).
 
@@ -296,16 +334,16 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
   </Tab>
 
   <Tab title="Colombia (CO)">
-    Documentos fiscais colombianos (DIAN).
+    Documentos fiscais colombianos (DIAN). Campos que costumam ser configurados:
 
-    | Campo | Tipo | Obrigatório | Notas |
+    | Campo | Tipo | Obrigatório em Callback | Notas |
     |---|---|---|---|
-    | `cufe` | string | ✓ | Código fiscal único DIAN |
-    | `prefijo` | string | ✓ | Prefixo do documento |
-    | `numeroDian` | string | ✓ | Número de documento DIAN |
-    | `qrCode` | string (URL) \| null | | QR para o documento impresso |
-    | `numeroComprobante` | string \| null | | O número **visível**, já montado: `prefixo + consecutivo` |
-    | `ambiente` | `"1"` \| `"2"` \| null | | **`1` produção · `2` homologação** — o contrário do SRI |
+    | `cufe` | Texto | ✓ | Código fiscal único DIAN |
+    | `prefijo` | Texto | ✓ | Prefixo do documento |
+    | `numeroDian` | Texto | ✓ | Número de documento DIAN |
+    | `qrCode` | Texto | | QR para o documento impresso (URL) |
+    | `numeroComprobante` | Texto | | O número **visível**, já montado: `prefixo + consecutivo` |
+    | `ambiente` | Texto | | `"1"` ou `"2"`: **`1` produção · `2` homologação** — o contrário do SRI |
 
     ```json
     {
@@ -348,24 +386,24 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
       `numeroComprobante`. Mandar o montado nos dois faz a conciliação comparar `SETP990000001`
       contra `990000001`, e nunca cruzam.
 
-      Os dois campos são **opcionais dentro de `document`**: quem já manda callbacks sem eles
-      continua funcionando. Isso não se estende à raiz: os campos listados em
+      Os dois campos são **opcionais na configuração habitual**: quem já manda callbacks sem
+      eles continua funcionando. Isso não se estende à raiz: os campos listados em
       [O que é obrigatório, por evento](#o-que-é-obrigatório-por-evento) são obrigatórios, e um
       callback sem eles recebe `400`.
     </Note>
   </Tab>
 
   <Tab title="Equador (EC)">
-    Documentos fiscais equatorianos (SRI).
+    Documentos fiscais equatorianos (SRI). Campos que costumam ser configurados:
 
-    | Campo | Tipo | Obrigatório | Notas |
-    |---|---|---|---|
-    | `claveAcceso` | string | ✓ | Exatamente 49 dígitos — chave de acesso SRI |
-    | `numeroComprobante` | string \| null | | O número **visível**, já montado: `estab-ptoEmi-secuencial` |
-    | `ambiente` | `'1'` / `'2'` \| null | | `1` = teste, `2` = produção |
-    | `establecimiento` | string \| null | | Código do estabelecimento (`001`) |
-    | `puntoEmision` | string \| null | | Código do ponto de emissão (`020`) |
-    | `secuencial` | string \| null | | Sequencial do comprovante (`000000123`) |
+    | Campo | Tipo | Tamanho | Obrigatório em Callback | Notas |
+    |---|---|---|---|---|
+    | `claveAcceso` | Texto | 49 | ✓ | Chave de acesso SRI |
+    | `numeroComprobante` | Texto | | | O número **visível**, já montado: `estab-ptoEmi-secuencial` |
+    | `ambiente` | Texto | | | `"1"` = teste, `"2"` = produção |
+    | `establecimiento` | Texto | | | Código do estabelecimento (`001`) |
+    | `puntoEmision` | Texto | | | Código do ponto de emissão (`020`) |
+    | `secuencial` | Texto | | | Sequencial do comprovante (`000000123`) |
 
     <Note>
       **`numeroAutorizacion` foi retirado do contrato.** No esquema de autorização on-line o
@@ -413,14 +451,14 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
   </Tab>
 
   <Tab title="Chile (CL)">
-    Documentos fiscais chilenos (SII DTE).
+    Documentos fiscais chilenos (SII DTE). Campos que costumam ser configurados:
 
-    | Campo | Tipo | Obrigatório | Notas |
+    | Campo | Tipo | Obrigatório em Callback | Notas |
     |---|---|---|---|
-    | `folio` | int / string | ✓ | Número de folio do DTE |
-    | `ted` | string | ✓ | TED (Timbre Electrónico) — base64 ou fragmento XML |
-    | `tipoDte` | int / string | ✓ | Tipo DTE (ex.: `33` = factura electrónica) |
-    | `trackId` | string \| null | | Track ID SII para queries de seguimento |
+    | `folio` | Número | ✓ | Número de folio do DTE |
+    | `ted` | Texto | ✓ | TED (Timbre Electrónico) — base64 ou fragmento XML |
+    | `tipoDte` | Número | ✓ | Tipo DTE (ex.: `33` = factura electrónica) |
+    | `trackId` | Texto | | Track ID SII para consultas de acompanhamento |
 
     ```json
     {
@@ -455,8 +493,9 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
   <Tab title="Argentina (AR)">
     Documentos fiscais argentinos (ARCA, antiga AFIP).
 
-    **`document` é o bloco do seu provedor, e o Fire não o valida.** Não exige chaves nem converte
-    tipos: guarda-o tal como chega em `fiscal.authority.countryData` e o publica nos eventos. É o
+    **Costuma ser configurado sem campos, então `document` é livre.** O Fire não exige chaves nem
+    converte tipos: guarda-o tal como chega em `fiscal.authority.countryData` e o publica nos
+    eventos. Se a conta adicionar campos ao vendor, eles são exigidos como em qualquer país. É o
     mesmo bloco que a [numeração](/pt/fiscal-providers/contract#52-document--o-documento-numerado)
     devolve. O que o Fire precisa vai na raiz, e é exigido igual a todos os países: em `authorized`,
     `documentNumber` (por exemplo `00001-00012345`), valores, datas e arquivos.
@@ -495,13 +534,13 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
   </Tab>
 
   <Tab title="Venezuela (VE)">
-    Documentos fiscais venezuelanos (SENIAT).
+    Documentos fiscais venezuelanos (SENIAT). Campos que costumam ser configurados:
 
-    | Campo | Tipo | Obrigatório | Notas |
+    | Campo | Tipo | Obrigatório em Callback | Notas |
     |---|---|---|---|
-    | `numeroControl` | string | ✓ | Número da faixa de controle emitida pela SENIAT |
-    | `numeroFactura` | string | ✓ | Número da fatura |
-    | `rifEmisor` | string \| null | | RIF do emissor |
+    | `numeroControl` | Texto | ✓ | Número da faixa de controle emitida pela SENIAT |
+    | `numeroFactura` | Texto | ✓ | Número da fatura |
+    | `rifEmisor` | Texto | | RIF do emissor |
 
     ```json
     {
@@ -580,9 +619,9 @@ A forma exigida de `document` depende de `country`. **`document` leva SOMENTE os
 
 ### Resultado negativo (`rejected`)
 
-Para estados não autorizados, omita `document` (ou envie `null`) e forneça `failure`. `country` ainda se aplica (valida o roteamento); o documento não é exigido porque não há artefato autorizado — e `documentType`/`docSubtype` também não, já que não há comprovante a tipificar.
+Para estados não autorizados, omita `document` (ou envie `null`) e forneça `failure`. `country` continua obrigatório; o documento não é exigido porque não há artefato autorizado — e `documentType`/`docSubtype` também não, já que não há comprovante a tipificar.
 
-**Um resultado negativo não guarda dados de comprovante.** Se você enviar `documentNumber`, `providerDocId`, `issuedAt`, `authorizedAt`, valores, `pdfUrl`, `xmlUrl` ou `graphic` com `rejected`, o Fire os ignora: só são guardados `documentType`, `docSubtype`, as chaves do país em `document`, `failure`, `provider` e `metadata`. Um documento que já tinha dados de comprovante os mantém.
+**Um resultado negativo não guarda dados de comprovante.** Se você enviar `documentNumber`, `providerDocId`, `issuedAt`, `authorizedAt`, valores, `pdfUrl`, `xmlUrl` ou `graphic` com `rejected`, o Fire os ignora: só são guardados `documentType`, `docSubtype`, as chaves de `document`, `failure`, `provider` e `metadata`. Um documento que já tinha dados de comprovante os mantém.
 
 ```json Rejeitado
 {
@@ -723,6 +762,21 @@ O body traz **dois ids distintos** para não haver ambiguidade: `eventId` é o i
 }
 ```
 
+```json 400 — document não cumpre os campos do vendor
+{
+  "success": false,
+  "error": "VALIDATION_ERROR",
+  "message": "Datos de entrada inválidos",
+  "details": [
+    {
+      "code": "custom",
+      "path": ["document", "claveAcceso"],
+      "message": "document.claveAcceso must be 49 characters long"
+    }
+  ]
+}
+```
+
 ```json 401 — API key faltando ou inválida
 {
   "success": false,
@@ -801,6 +855,7 @@ Esta é a matriz completa de comportamento — cada combinação que você pode 
 | `eventId` não emitido pelo Fire para esse `orderId` | **`400`** — `eventId` incorreto/inventado |
 | Pedido/evento fora da conta + vendor da sua API key | **`403`** |
 | Payload malformado (Zod), campos obrigatórios faltando | **`400`** |
+| Falta em `document` um campo que o vendor marca obrigatório em Callback, ou um campo configurado chega com outro tipo ou tamanho | **`400`** `VALIDATION_ERROR` — `details[].path` nomeia o campo |
 | `eventType` `denied` ou `error` (retirados em 2026-11-08) | **`400`** `VALIDATION_ERROR` — no lugar, envie `rejected` |
 | API key faltando / inválida | **`401`** |
 | Auth store momentaneamente inacessível | **`503`** — transitório, **retente** |
@@ -842,7 +897,7 @@ Quem consome `order.invoiced` ou `order.reversed` lê **exatamente o que você e
 
 Os campos da raiz caem em `fiscal.authority` (ou `cancellation.fiscal.authority`) com os mesmos nomes, exceto os três valores, que se agrupam em `authority.amounts`. `document` vira `authority.countryData`, e `provider` e `metadata` viram `providerIdentity` e `providerMetadata` (`null` se ausentes ou vazios). A tabela campo a campo está em [Do callback aos eventos](/pt/fiscal/callback-to-events#onde-cai-cada-campo-do-callback).
 
-**`document` e `countryData` são o mesmo bloco.** O Fire não mantém uma lista das chaves de cada país: tudo o que vem em `document` e não é campo canônico chega intacto a `countryData`. Um identificador novo que o seu ente passe a exigir viaja até os eventos sem nenhuma mudança do lado do Fire.
+**`document` e `countryData` são o mesmo bloco.** A lista de campos da conta valida, não filtra: tudo o que vem em `document` e não é campo canônico chega intacto a `countryData`, configurado ou não. Um identificador novo que o seu ente passe a exigir viaja até os eventos sem nenhuma mudança do lado do Fire; a conta só o adiciona à lista se quiser que o Fire o exija.
 
 ### Por que este endpoint mantém o caminho `/v1`
 

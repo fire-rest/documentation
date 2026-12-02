@@ -1,11 +1,11 @@
 ---
 title: "Fiscal callback"
 api: "POST https://app.fire.rest/api/v1/webhooks/fiscal/callback"
-description: "Inbound endpoint your fiscal provider POSTs to when a fiscal document changes state. Multi-country (BR, CO, EC, CL, AR, VE). Updates the order's fiscal state inside Fire and triggers order.invoiced / order.reversed for every country."
+description: "Inbound endpoint your fiscal provider POSTs to when a fiscal document changes state. Any country. Updates the order's fiscal state inside Fire and triggers order.invoiced / order.reversed for every country."
 authMethod: "bearer"
 ---
 
-This endpoint is **inbound** — your fiscal provider POSTs to it whenever a fiscal document is authorized, rejected or cancelled, or its printable representation is ready. It is the **canonical, multi-country fiscal callback API** that accepts payloads from BR, CO, EC, CL, AR, VE. Fire validates the payload, stores the authority's verdict on the order, and dispatches `order.invoiced` / `order.reversed` to your Integration Flows — for every country. What you send here is what the event consumers read: see [From the callback to the events](#from-the-callback-to-the-events).
+This endpoint is **inbound** — your fiscal provider POSTs to it whenever a fiscal document is authorized, rejected or cancelled, or its printable representation is ready. It is the **canonical, multi-country fiscal callback API**: it accepts any country. Fire validates the payload, stores the authority's verdict on the order, and dispatches `order.invoiced` / `order.reversed` to your Integration Flows — for every country. What you send here is what the event consumers read: see [From the callback to the events](#from-the-callback-to-the-events).
 
 <Note>
   **This endpoint is asynchronous.** Fire authenticates, runs the source-of-truth + tenant guard, deduplicates, pre-marks the order as `processing`, and **enqueues** the callback — then returns **`202 Accepted`** with a `webhookEventId` (typically in under 100&nbsp;ms). The `fiscal_documents` / `orders.fiscal` update happens a moment later in a background worker (usually within ~2&nbsp;seconds). To check the processing outcome, poll [`GET /v1/webhooks/events/{webhookEventId}`](#checking-the-outcome). Client-fixable problems (bad payload, wrong `eventId`, wrong tenant, action reusing another event's id) are rejected **synchronously** with `4xx` **before** the `202`.
@@ -42,10 +42,14 @@ This endpoint requires an **API key with the `webhooks:fiscal` scope**, vendor-s
 
 ## Request body
 
-The body is a JSON object with these top-level fields. **Everything canonical lives up here**; `document` carries ONLY your country authority vocabulary, picked by `country` — see [Document by country](#document-by-country) below.
+The body is a JSON object with these top-level fields. **Everything canonical lives up here**; `document` carries ONLY your authority's vocabulary, and the fields it must carry are the ones the account configured for your vendor — see [Validating `document`](#validating-document) below.
+
+<Warning>
+  **Change — 2026-11-08: `document` is validated against your vendor's fields, not by country.** What `document` must carry is no longer a fixed contract per country: it is the list of fields the account configured for the vendor of your API key. Same endpoint, same body and same API key; a `document` that does not match that list gets `400 VALIDATION_ERROR` naming the field.
+</Warning>
 
 <ParamField body="country" type="string" required>
-  ISO 3166-1 alpha-2 country code. One of `BR`, `CO`, `EC`, `CL`, `AR`, `VE`. Determines the validation rules for the `document` object.
+  ISO 3166-1 alpha-2 country code (`BR`, `CO`, `EC`, `AR`…). Any country is accepted. Together with your API key's vendor, it selects which `document` fields configured by the account apply — see [Validating `document`](#validating-document).
 
   **Formerly named `countryCode`.**
 </ParamField>
@@ -88,14 +92,14 @@ The body is a JSON object with these top-level fields. **Everything canonical li
 </ParamField>
 
 <ParamField body="document" type="object">
-  Your country authority vocabulary, and **nothing else**: `claveAcceso`, `cufe`, `chaveAcesso`, `folio`, `cae`… **Required** when `eventType` is `authorized`, `cancelled` or `fiscal_graphic`. See [Document by country](#document-by-country).
+  Your authority's vocabulary, and **nothing else**: `claveAcceso`, `cufe`, `chaveAcesso`, `folio`, `cae`… A JSON object. **Required** when `eventType` is `authorized`, `cancelled` or `fiscal_graphic`. Its keys are checked against the fields the account configured for your vendor — see [Validating `document`](#validating-document).
 
   The common fields —`documentType`, the number, the URLs, the amounts, the dates— **do not live in here**: they are at the root. Everything in `document` reaches the events as `authority.countryData`, with the same key names.
 </ParamField>
 
 ### Canonical fields (root)
 
-They mean the same thing in all six countries, so they live at the **root** of the payload rather than inside `document`. Same rule as the fiscal numbering response, so the same fact is never looked up at two different depths depending on which path it came in through.
+They mean the same thing in every country, so they live at the **root** of the payload rather than inside `document`. Same rule as the fiscal numbering response, so the same fact is never looked up at two different depths depending on which path it came in through.
 
 <ParamField body="documentType" type="string">
   `SALE_INVOICE` or `CREDIT_NOTE` — the same vocabulary as the fiscal numbering. **Required when there is a document** (`authorized` / `cancelled`), and it must match the event: `authorized` is a `SALE_INVOICE`, `cancelled` is a `CREDIT_NOTE`. Any other combination returns `400`.
@@ -226,9 +230,36 @@ What each regime calls its document goes in `docSubtype`, and that one is **open
 
 `authorizedAt`, `cancelledAt`, `authorizationMode` and `provider` are always optional. A required field sent as `null` counts as missing.
 
-## Document by country
+## Validating `document`
 
-The required shape of `document` depends on `country`. **`document` carries ONLY that country authority identifiers** — the fields common to all six live at the root of the payload, above.
+`document` has no fixed contract per country. **The account decides what it must carry**, per vendor, in **Settings → Invoicing**, under **Document fields**. Each field has:
+
+| Setting | What it does |
+|---|---|
+| **Field** | The key inside `document`. A key inside a group is written with a dot: `rango.prefijo` |
+| **Type** | `text`, `number` or `boolean` |
+| **Length** | Exact number of characters. Text fields only; empty means any length |
+| **Required on** | **Numbering**, **Callback**, or both. This endpoint only enforces **Callback** |
+
+Fire takes the list of the vendor bound to your API key, for the `country` of the payload, and checks `document` against it on every callback that carries one:
+
+- A field marked required on **Callback** that is missing or `null` → `400`.
+- A configured field sent with another type → `400`. A `number` field takes a JSON number, not a string: `"numero": 1`, not `"numero": "1"`.
+- A text field whose configured length does not match → `400`.
+- A key that is **not** in the list is accepted and stored as is.
+- A field inside a group is only checked when the group was sent.
+- **A vendor with no configured fields accepts any `document`**, as long as it is an object.
+- Changes to the configuration apply within **60 seconds**.
+
+The `400` names each field in `details[].path` (`["document", "<key>"]`) and in the message:
+
+| Problem | Message |
+|---|---|
+| Required on Callback, missing | `document.protocolo is required and missing` |
+| Another type | `document.numero must be a number` (also `must be text`, `must be a boolean`) |
+| Another length | `document.claveAcceso must be 49 characters long` |
+
+This only concerns `document`. The canonical root fields —`documentNumber`, dates, amounts, `pdfUrl` / `xmlUrl`, `providerDocId`— are still required per event, as in [What is required, per event](#what-is-required-per-event).
 
 <Warning>
   **`document` changed contents**
@@ -247,20 +278,27 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
   `documentNumber`, `authorizedAt` and `graphic`.
 </Warning>
 
+### Examples by country
+
+<Info>
+  **These are examples, not contracts.** Each tab shows the fields an account typically configures for a vendor in that country, and a complete `authorized` payload. What your callback must carry is what **your** account configured for **your** vendor; if something is missing, the `400` names the field.
+</Info>
+
 <Tabs>
   <Tab title="Brazil (BR)">
     Brazilian fiscal documents (NF-e / NFC-e). Use this country code when sending callbacks from any BR fiscal provider.
 
-    In addition to the [canonical root fields](#canonical-fields-root) (`documentType`, `docSubtype`, `documentNumber`, `pdfUrl`, `xmlUrl`, `issuedAt`, etc.), BR requires these specific identifiers:
+    In addition to the [canonical root fields](#canonical-fields-root) (`documentType`, `docSubtype`, `documentNumber`, `pdfUrl`, `xmlUrl`, `issuedAt`, etc.), a Brazilian vendor is typically configured with these fields:
 
-    | Field | Type | Required | Notes |
-    |---|---|---|---|
-    | `chaveAcesso` | string | ✓ | Exactly 44 digits — SEFAZ access key |
-    | `protocolo` | string | ✓ | SEFAZ authorization protocol |
-    | `numero` | int / string | ✓ | Document number |
-    | `serie` | int / string \| null | | Document series (encoded in chave) |
-    | `modelo` | `55` / `65` \| null | | `55` = NF-e, `65` = NFC-e |
-    | `cStat` | int / string \| null | | SEFAZ status code: `100` authorized, `135` cancellation registered, `865` rejected. Reaches the events as `authority.countryData.cStat` |
+    | Field | Type | Length | Required on Callback | Notes |
+    |---|---|---|---|---|
+    | `chaveAcesso` | text | 44 | ✓ | SEFAZ access key |
+    | `protocolo` | text | | ✓ | SEFAZ authorization protocol |
+    | `numero` | number | | ✓ | Document number |
+    | `serie` | number | | | Document series (encoded in chave) |
+    | `modelo` | number | | | `55` = NF-e, `65` = NFC-e |
+
+    `cStat` (SEFAZ status code: `100` authorized, `135` cancellation registered, `865` rejected) is not usually in the list: like any extra key, it is accepted and reaches the events as `authority.countryData.cStat`.
 
     The example below is a complete `authorized` payload: every root field it shows is **required** for that event, except `provider` and `metadata`, which are optional and reach the order as `authority.providerIdentity` and `authority.providerMetadata` — see [What is required, per event](#what-is-required-per-event).
 
@@ -297,16 +335,16 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
   </Tab>
 
   <Tab title="Colombia (CO)">
-    Colombian fiscal documents (DIAN).
+    Colombian fiscal documents (DIAN). Fields typically configured:
 
-    | Field | Type | Required | Notes |
+    | Field | Type | Required on Callback | Notes |
     |---|---|---|---|
-    | `cufe` | string | ✓ | DIAN unique fiscal code |
-    | `prefijo` | string | ✓ | Document prefix |
-    | `numeroDian` | string | ✓ | DIAN document number |
-    | `qrCode` | string (URL) \| null | | QR for the printed document |
-    | `numeroComprobante` | string \| null | | The **visible** number, already assembled: `prefix + consecutive` |
-    | `ambiente` | `"1"` \| `"2"` \| null | | **`1` production · `2` testing** — the opposite of the SRI |
+    | `cufe` | text | ✓ | DIAN unique fiscal code |
+    | `prefijo` | text | ✓ | Document prefix |
+    | `numeroDian` | text | ✓ | DIAN document number |
+    | `qrCode` | text | | QR for the printed document (URL) |
+    | `numeroComprobante` | text | | The **visible** number, already assembled: `prefix + consecutive` |
+    | `ambiente` | text | | `"1"` or `"2"`: **`1` production · `2` testing** — the opposite of the SRI |
 
     ```json
     {
@@ -349,24 +387,24 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
       number is `numeroComprobante`. Sending the assembled one in both makes reconciliation
       compare `SETP990000001` against `990000001`, and they never match.
 
-      Both fields are **optional inside `document`**: whoever already sends callbacks without them
-      keeps working. That does not extend to the root: the fields listed in
+      Both fields are **optional in the typical configuration**: whoever already sends callbacks
+      without them keeps working. That does not extend to the root: the fields listed in
       [What is required, per event](#what-is-required-per-event) are required, and a callback missing
       them receives `400`.
     </Note>
   </Tab>
 
   <Tab title="Ecuador (EC)">
-    Ecuadorian fiscal documents (SRI).
+    Ecuadorian fiscal documents (SRI). Fields typically configured:
 
-    | Field | Type | Required | Notes |
-    |---|---|---|---|
-    | `claveAcceso` | string | ✓ | Exactly 49 digits — SRI access key |
-    | `numeroComprobante` | string \| null | | The **visible** number, already assembled: `estab-ptoEmi-secuencial` |
-    | `ambiente` | `'1'` / `'2'` \| null | | `1` = test, `2` = production |
-    | `establecimiento` | string \| null | | Establishment code (`001`) |
-    | `puntoEmision` | string \| null | | Emission point code (`020`) |
-    | `secuencial` | string \| null | | Document sequence number (`000000123`) |
+    | Field | Type | Length | Required on Callback | Notes |
+    |---|---|---|---|---|
+    | `claveAcceso` | text | 49 | ✓ | SRI access key |
+    | `numeroComprobante` | text | | | The **visible** number, already assembled: `estab-ptoEmi-secuencial` |
+    | `ambiente` | text | | | `"1"` = test, `"2"` = production |
+    | `establecimiento` | text | | | Establishment code (`001`) |
+    | `puntoEmision` | text | | | Emission point code (`020`) |
+    | `secuencial` | text | | | Document sequence number (`000000123`) |
 
     <Note>
       **`numeroAutorizacion` was removed from the contract.** Under the online authorization
@@ -414,14 +452,14 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
   </Tab>
 
   <Tab title="Chile (CL)">
-    Chilean fiscal documents (SII DTE).
+    Chilean fiscal documents (SII DTE). Fields typically configured:
 
-    | Field | Type | Required | Notes |
+    | Field | Type | Required on Callback | Notes |
     |---|---|---|---|
-    | `folio` | int / string | ✓ | DTE folio number |
-    | `ted` | string | ✓ | TED (Timbre Electrónico) — base64 or XML fragment |
-    | `tipoDte` | int / string | ✓ | DTE type (e.g. `33` = factura electrónica) |
-    | `trackId` | string \| null | | SII tracking ID for follow-up queries |
+    | `folio` | number | ✓ | DTE folio number |
+    | `ted` | text | ✓ | TED (Timbre Electrónico) — base64 or XML fragment |
+    | `tipoDte` | number | ✓ | DTE type (e.g. `33` = factura electrónica) |
+    | `trackId` | text | | SII tracking ID for follow-up queries |
 
     ```json
     {
@@ -456,9 +494,9 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
   <Tab title="Argentina (AR)">
     Argentine fiscal documents (ARCA, formerly AFIP).
 
-    **`document` is your provider's block, and Fire does not validate it.** It does not require any
-    key or convert types: it stores it as is in `fiscal.authority.countryData` and publishes it in
-    the events. It is the same block the [numbering](/en/fiscal-providers/contract#52-document--the-numbered-document)
+    **Typically configured with no fields, so `document` is free.** Fire does not require any key
+    or convert types: it stores it as is in `fiscal.authority.countryData` and publishes it in
+    the events. If the account adds fields to the vendor, they are enforced like in any country. It is the same block the [numbering](/en/fiscal-providers/contract#52-document--the-numbered-document)
     returns. What Fire needs goes at the root, and is required the same as in every country: on
     `authorized`, `documentNumber` (for example `00001-00012345`), amounts, dates and files.
 
@@ -496,13 +534,13 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
   </Tab>
 
   <Tab title="Venezuela (VE)">
-    Venezuelan fiscal documents (SENIAT).
+    Venezuelan fiscal documents (SENIAT). Fields typically configured:
 
-    | Field | Type | Required | Notes |
+    | Field | Type | Required on Callback | Notes |
     |---|---|---|---|
-    | `numeroControl` | string | ✓ | Number from the control range issued by SENIAT |
-    | `numeroFactura` | string | ✓ | Invoice number |
-    | `rifEmisor` | string \| null | | Emitter RIF |
+    | `numeroControl` | text | ✓ | Number from the control range issued by SENIAT |
+    | `numeroFactura` | text | ✓ | Invoice number |
+    | `rifEmisor` | text | | Emitter RIF |
 
     ```json
     {
@@ -581,9 +619,9 @@ The required shape of `document` depends on `country`. **`document` carries ONLY
 
 ### Negative outcome (`rejected`)
 
-For non-authorized states, omit `document` (or send it as `null`) and provide `failure`. `country` still applies (it validates routing); the document itself is not required because there is no authorized artifact — and neither are `documentType`/`docSubtype`, since there is no document to type.
+For non-authorized states, omit `document` (or send it as `null`) and provide `failure`. `country` is still required; the document itself is not required because there is no authorized artifact — and neither are `documentType`/`docSubtype`, since there is no document to type.
 
-**A negative outcome stores no receipt data.** If you send `documentNumber`, `providerDocId`, `issuedAt`, `authorizedAt`, amounts, `pdfUrl`, `xmlUrl` or `graphic` with `rejected`, Fire ignores them: only `documentType`, `docSubtype`, the country's `document` keys, `failure`, `provider` and `metadata` are kept. A document that already had receipt data keeps it.
+**A negative outcome stores no receipt data.** If you send `documentNumber`, `providerDocId`, `issuedAt`, `authorizedAt`, amounts, `pdfUrl`, `xmlUrl` or `graphic` with `rejected`, Fire ignores them: only `documentType`, `docSubtype`, the `document` keys, `failure`, `provider` and `metadata` are kept. A document that already had receipt data keeps it.
 
 ```json Rejected
 {
@@ -724,6 +762,21 @@ The body carries **two distinct ids** so there is no ambiguity: `eventId` is the
 }
 ```
 
+```json 400 — document does not match the vendor's fields
+{
+  "success": false,
+  "error": "VALIDATION_ERROR",
+  "message": "Datos de entrada inválidos",
+  "details": [
+    {
+      "code": "custom",
+      "path": ["document", "claveAcceso"],
+      "message": "document.claveAcceso must be 49 characters long"
+    }
+  ]
+}
+```
+
 ```json 401 — missing or invalid API key
 {
   "success": false,
@@ -805,6 +858,7 @@ This is the full behavior matrix — every combination you can send:
 | `eventId` not emitted by Fire for this `orderId` | **`400`** — wrong/invented `eventId` |
 | Order/event not under your API key's account + vendor | **`403`** |
 | Malformed payload (Zod), missing required fields | **`400`** |
+| `document` lacks a field the vendor marks required on Callback, or a configured field has another type or length | **`400`** `VALIDATION_ERROR` — `details[].path` names the field |
 | `eventType` `denied` or `error` (retired on 2026-11-08) | **`400`** `VALIDATION_ERROR` — send `rejected` instead |
 | Missing / invalid API key | **`401`** |
 | Auth store momentarily unreachable | **`503`** — transient, **retry** |
@@ -846,7 +900,7 @@ Whoever consumes `order.invoiced` or `order.reversed` reads **exactly what you s
 
 The root fields land in `fiscal.authority` (or `cancellation.fiscal.authority`) with the same names, except the three amounts, which are grouped in `authority.amounts`. `document` becomes `authority.countryData`, and `provider` and `metadata` become `providerIdentity` and `providerMetadata` (`null` when absent or empty). The field-by-field table is in [From the callback to the events](/en/fiscal/callback-to-events#where-each-field-of-the-callback-lands).
 
-**`document` and `countryData` are the same block.** Fire does not keep a list of each country's keys: anything in `document` that is not a canonical field reaches `countryData` untouched. A new identifier your authority starts requiring travels to the events with no change on Fire's side.
+**`document` and `countryData` are the same block.** The account's field list validates, it does not filter: anything in `document` that is not a canonical field reaches `countryData` untouched, configured or not. A new identifier your authority starts requiring travels to the events with no change on Fire's side; the account adds it to the list only if it wants Fire to require it.
 
 ### Why this endpoint keeps its `/v1` path
 

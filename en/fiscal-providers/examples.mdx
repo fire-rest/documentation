@@ -7,6 +7,12 @@ None of this is made up: these are real calls between FIRE and a working fiscal 
 with the identifiers changed. They are useful for checking an implementation against
 something that already works, instead of against a description.
 
+<Note>
+  **The Ecuador and Colombia captures are from contract v1**: route per country and a `document`
+  fixed by FIRE. Those providers are still on v1. On v2 the request body is the same; what changes
+  is shown in [The same sale on contract v2](#the-same-sale-on-contract-v2).
+</Note>
+
 ## Numbering a sale
 
 The request is **the same for both countries** —same fields, same order—; what changes is
@@ -90,7 +96,7 @@ what you need to read the example; the full request, field by field, is in the
         "qr": "1308202601000000000000110050040000000521234567811"
       },
       "failure": null,
-      "provider": { "name": "hio.fiscalization", "version": "dev" },
+      "provider": { "name": "acme.fiscal", "version": "dev" },
       "metadata": { "externalDeviceId": "1", "externalStoreCode": "K004" }
     }
     ```
@@ -193,7 +199,7 @@ what you need to read the example; the full request, field by field, is in the
       },
       "graphic": null,
       "failure": null,
-      "provider": { "name": "hio.fiscalization", "version": "dev" },
+      "provider": { "name": "acme.fiscal", "version": "dev" },
       "metadata": { "externalStoreCode": "K039" }
     }
     ```
@@ -220,6 +226,73 @@ And two things common to both countries:
 - **`status: "INVOICED"`**, not `"PENDING"`. Right after numbering, a document is always
   pending authorization — that is the normal condition, not a state to report.
 
+## The same sale on contract v2
+
+**This section is not a capture**: it is the Ecuador sale above, rebuilt to show what changes on v2. The body FIRE sends is the same; only the route changes.
+
+```json
+POST {baseUrl}/api/v2/fiscal/prekeys
+x-api-key: ••••
+
+{
+  "country": "EC",
+  "operation": "INVOICE",
+  "orderCode": "E2E-NUM-B-1786636044723",
+  "…": "the same body as on v1"
+}
+```
+
+Say the account configured, for that vendor, `claveAcceso` as text of 49 characters, required in Numbering. A response that meets it:
+
+```json
+HTTP 200
+
+{
+  "status": "INVOICED",
+  "country": "EC",
+  "orderCode": "E2E-NUM-B-1786636044723",
+  "reused": false,
+  "retryable": false,
+  "authorizationMode": "ONLINE",
+  "issuedAt": "2026-08-13T15:47:26.057337855Z",
+  "documentNumber": "005-004-000000052",
+  "document": {
+    "numeroComprobante": "005-004-000000052",
+    "claveAcceso": "1308202601000000000000110050040000000521234567811",
+    "establecimiento": "005",
+    "puntoEmision": "004",
+    "secuencial": "000000052"
+  },
+  "graphic": {
+    "qr": "1308202601000000000000110050040000000521234567811"
+  },
+  "failure": null,
+  "provider": { "name": "acme.fiscal", "version": "dev" },
+  "metadata": { "externalDeviceId": "1", "externalStoreCode": "K004" }
+}
+```
+
+- **`documentNumber` is at the root**, and it is required. On v1, FIRE fell back to
+  `document.numeroComprobante`; on v2 there is no fallback.
+- **`claveAcceso` is checked against the list**: present, text, 49 characters. The other keys of
+  `document` are not in the list, so they are accepted and stored as they came.
+- **No `ambiente`.** On v2 the environment is declared once by the healthcheck
+  (`GET {baseUrl}/api/v2/fiscal/health`), not on every numbering.
+
+### When `document` does not meet the list
+
+If that same response came without `claveAcceso`, or with 48 characters, FIRE **does not accept
+it**. There is no error response to show —you answered `200`—: the numbering is left `PENDING`
+with `PROVIDER_CONTRACT_VIOLATION`, and the recorded reason names the key:
+
+```
+document.claveAcceso: must be 49 characters long
+```
+
+It is `PENDING` and not `FAILED_FINAL` because you did answer: you may have consumed a sequential.
+The retry arrives with the same `orderCode`, and it has to return the same document with
+`reused: true`.
+
 ## When it fails
 
 ### The same request, with the store outside the provider's catalog
@@ -239,7 +312,7 @@ HTTP 422
   },
   "document": null,
   "graphic": null,
-  "provider": { "name": "hio.fiscalization", "version": "" }
+  "provider": { "name": "acme.fiscal", "version": "" }
 }
 ```
 
@@ -277,7 +350,7 @@ HTTP 500
   },
   "document": null,
   "graphic": null,
-  "provider": { "name": "hio.fiscalization", "version": "", "reference": "req-01H8XK3M4P" }
+  "provider": { "name": "acme.fiscal", "version": "", "reference": "req-01H8XK3M4P" }
 }
 ```
 
@@ -313,11 +386,13 @@ provider does not know these states and does not have to emit them:
 | Non-`2xx` with `retryable: false` | `FAILED_FINAL` — there is none, and retrying will not help |
 | Non-`2xx` with `retryable: true` | `FAILED_RETRYABLE` — there is none, it can be retried |
 | **No response** (timeout, dropped connection) | `PENDING` — **we do not know whether it numbered** |
+| **`2xx` that does not meet the contract** — `country` or `orderCode` that do not match, or a `document` that fails the account's list | `PENDING` with `PROVIDER_CONTRACT_VIOLATION` — **you answered, so you may have numbered** |
 
 <Note>
   `PENDING` cannot come from the provider by definition: stating it would imply having
-  answered. It is the "there was no response" state, and it is the most delicate one — the
-  provider may have numbered and consumed a sequential without us finding out.
+  answered. It is the "we do not know" state —there was no response, or the response could not
+  be accepted— and it is the most delicate one: the provider may have numbered and consumed a
+  sequential without us being able to read it.
 
   That is why **your deduplication has to be by `orderCode`**: the retry arrives with the same
   `orderCode` and must return **the same document** with `reused: true`, instead of numbering another one.
