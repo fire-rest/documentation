@@ -130,12 +130,13 @@ Todos os valores vão em **decimais da moeda** (`22.90`, não `229000`).
                   Troco dado durante o turno **por um meio fora do caixa** (por exemplo, Pago Móvil): `{ amount, count, byProcessor: [{ method, processor, name, amount, count }] }`. O Fire registra a venda em dinheiro líquida do troco, mas esse dinheiro ficou na gaveta, então entra em `systemCash`. `null` se o turno não teve, em v1 e em turnos reportados antes deste campo.
                 </ResponseField>
                 <ResponseField name="systemCash" type="number">O que deveria haver na gaveta. v2: fundo + recebido + troco fora do caixa − sangrias. v1: recebido.</ResponseField>
-                <ResponseField name="declaredCash" type="number">O valor contado **vigente**: se o turno foi corrigido, o valor da última correção. v2: a gaveta inteira, com o fundo. v1: líquido, sem o fundo.</ResponseField>
+                <ResponseField name="fundInSystemCash" type="number">Quanto de `systemCash` é fundo de abertura. v2: `openingBalance` menos as sangrias com `source: "FUND"`, com teto em `systemCash` e nunca negativo. `0` = o que deveria haver é só venda: o fundo saiu inteiro antes da contagem. Sem retiradas de fundo é o fundo inteiro, como sempre. v1: `0`. A venda contada é `declaredCash − fundInSystemCash`.</ResponseField>
+                <ResponseField name="declaredCash" type="number">O valor contado **vigente**: se o turno foi corrigido, o valor da última correção. v2: a gaveta, com o fundo que não saiu como retirada de fundo (`fundInSystemCash`). v1: líquido, sem o fundo.</ResponseField>
                 <ResponseField name="discrepancy" type="number">`declaredCash − systemCash`, com o valor contado vigente. Negativo = falta.</ResponseField>
                 <ResponseField name="discrepancyType" type="string">`MATCH`, `SHORTAGE` ou `OVERAGE`, com o valor contado vigente.</ResponseField>
                 <ResponseField name="reason" type="string">Motivo da diferença. Num turno corrigido, o que a última correção deixou: `OTHER` se já não há falta.</ResponseField>
                 <ResponseField name="notes" type="string | null">Texto livre. Num turno corrigido, `Corrección N: <motivo>` da última correção.</ResponseField>
-                <ResponseField name="withdrawals" type="object[]">`amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`) e `notes`.</ResponseField>
+                <ResponseField name="withdrawals" type="object[]">`amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`), `notes` e `source`: de onde saiu a sangria. `SALES` = da venda em dinheiro, `FUND` = do fundo de abertura, `null` = sem distinguir (v1, sangria anterior a este dado ou país sem fundo e venda separados). Não confundir com `corrections[].source`.</ResponseField>
                 <ResponseField name="authorization" type="object | null">`approvedBy` e `approvedAt` da conciliação: quem reportou o turno (`terminal:<id>` pelo POS, `user:<id>` pelo Backoffice) e a hora da conciliação. Não é o mesmo que `cash.authorization` de [`store.register_closed`](/pt/events/store-register-closed), que traz o usuário que gerou o código de autorização e quando foi usado.</ResponseField>
                 <ResponseField name="closeAuthorization" type="object | null">
                   O código do gerente com que o operador **entrou para fechar** o caixa no Fire POS: `tokenId` (id do código, nunca o código), `type` (`one_time`, um código dinâmico, ou `static`, o fixo da loja), `approvedBy` (quem gerou o código) e `approvedAt` (quando foi usado). É o mesmo `closeAuthorization` de [`store.register_closed`](/pt/events/store-register-closed). `null` se não houve código, se o turno foi fechado pelo Backoffice, em v1 e em turnos reportados antes deste campo.
@@ -231,13 +232,14 @@ Todos os valores vão em **decimais da moeda** (`22.90`, não `229000`).
               "withdrawalsTotal": 1500.00,
               "changeOutsideDrawer": null,
               "systemCash": 1300.00,
+              "fundInSystemCash": 200.00,
               "declaredCash": 1295.00,
               "discrepancy": -5.00,
               "discrepancyType": "SHORTAGE",
               "reason": "COUNTING_ERROR",
               "notes": null,
               "withdrawals": [
-                { "amount": 1500.00, "category": "SAFE_DROP", "withdrawnAt": "2026-11-10T17:40:00Z", "authorizer": { "uid": "u-0007", "name": "Carlos Lima" }, "notes": null }
+                { "amount": 1500.00, "category": "SAFE_DROP", "withdrawnAt": "2026-11-10T17:40:00Z", "authorizer": { "uid": "u-0007", "name": "Carlos Lima" }, "notes": null, "source": null }
               ],
               "authorization": null,
               "closeAuthorization": { "tokenId": "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f", "type": "one_time", "approvedBy": "u-0007", "approvedAt": "2026-11-10T21:03:40Z" },
@@ -268,7 +270,8 @@ Todos os valores vão em **decimais da moeda** (`22.90`, não `229000`).
 ## Como ler a resposta
 
 - **`summary.expectedCashSales` e os turnos não precisam somar igual.** O do dia é o dinheiro recebido no dia; o de cada turno, o que o Fire atribuiu a esse operador nessa faixa. Operadores que não fecharam, ou um turno reportado sem operador, fazem com que difiram.
-- **Leia `declaredCash` junto com `apiVersion`.** Um turno v2 conta a gaveta inteira, com o fundo; um turno v1 conta líquido, sem o fundo. `discrepancy` significa o mesmo nos dois.
+- **Leia `declaredCash` junto com `fundInSystemCash`.** Um turno v2 conta a gaveta com o fundo que não saiu como retirada de fundo; um turno v1 conta líquido, sem o fundo (`fundInSystemCash: 0`). A venda contada é `declaredCash − fundInSystemCash` nos dois, e `discrepancy` significa o mesmo.
+- **Fundo e venda separados.** Nos países onde o fechamento de caixa é em duas etapas — hoje Equador e Colômbia —, o fundo sai do caixa antes da contagem como uma sangria com `source: "FUND"`, e o valor contado é só venda. Não deduza pelo país: a etapa do fundo pode ser pulada, então leia `fundInSystemCash`. Para separar a venda entregue do fundo devolvido, filtre as sangrias por `source`, não por `category`: as duas usam `SAFE_DROP`. Veja [Fechamento em duas etapas](/pt/events/store-register-closed#fechamento-em-duas-etapas).
 - **Uma bandeira que falta não é escondida.** Se o seu POS envia `card.brand` vazio, esses pagamentos aparecem em `brand: null`.
 - **O troco dado fora do caixa faz parte do esperado.** Quando um operador dá o troco por um meio configurado para isso (por exemplo, Pago Móvil), `expectedCashSales` fica líquido desse troco e o turno o traz em `changeOutsideDrawer`:
 
@@ -357,6 +360,7 @@ O que um fechamento não guardou, não aparece depois. O Fire **não** reconstr�
 - Os dias agrupados só por processador voltam com `processors: null`, e `method` traz o código pelo qual se agrupavam.
 - Os dias fechados antes de se guardarem as bandeiras e o dinheiro entregue voltam com `brands: null` e `cash: null`.
 - Os turnos v1 voltam com `withdrawalsTotal: 0`, e `openingBalance` só se o POS o enviou (informativo).
+- As sangrias anteriores a fundo e venda separados voltam com `source: null`.
 - Os dias sem resumo de caixa voltam com `unreconciledOperators: null`, `shifts: []` e as contagens e valores de turnos de `summary` em `0` (`expectedCashSales` continua saindo dos pagamentos).
 - Nos dias fechados antes de a foto guardar o turno completo, `shifts` pode vir vazio (`[]`) mesmo com `summary` e `unreconciledOperators` completos.
 - Os turnos reportados antes de existir `closeAuthorization` voltam com `closeAuthorization: null`, e as correções anteriores a `source` e `afterDayClose`, com esses campos em `null`.
