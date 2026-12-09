@@ -130,12 +130,13 @@ All amounts are in **decimal units of the currency** (`22.90`, not `229000`).
                   Change handed out during the shift **through a payment method outside the drawer** (for example, Pago Móvil): `{ amount, count, byProcessor: [{ method, processor, name, amount, count }] }`. Fire records the cash sale net of the change, but that cash stayed in the drawer, so it is part of `systemCash`. `null` when the shift had none, on v1 and on shifts reported before this field.
                 </ResponseField>
                 <ResponseField name="systemCash" type="number">What should be in the drawer. v2: float + cash sales + change outside the drawer − withdrawals. v1: cash sales.</ResponseField>
-                <ResponseField name="declaredCash" type="number">The **current** counted cash: if the shift was corrected, the value of the last correction. v2: the whole drawer, float included. v1: net of the float.</ResponseField>
+                <ResponseField name="fundInSystemCash" type="number | null">How much of `systemCash` is opening float. v2: `openingBalance` minus the withdrawals with `source: "FUND"`, capped at `systemCash` and never negative. `0` = what should be in the drawer is sales only: the float came out in full before the count. With no float withdrawals it is the whole float, as always. v1: `0`. Counted sales are `declaredCash − fundInSystemCash`. `null` when the withdrawal detail does not add up to `withdrawalsTotal`.</ResponseField>
+                <ResponseField name="declaredCash" type="number">The **current** counted cash: if the shift was corrected, the value of the last correction. v2: the drawer, with the float that did not come out as a float withdrawal (`fundInSystemCash`). v1: net of the float.</ResponseField>
                 <ResponseField name="discrepancy" type="number">`declaredCash − systemCash`, with the current count. Negative = shortage.</ResponseField>
                 <ResponseField name="discrepancyType" type="string">`MATCH`, `SHORTAGE` or `OVERAGE`, with the current count.</ResponseField>
                 <ResponseField name="reason" type="string">Reason for the difference. On a corrected shift, the one the last correction left: `OTHER` when there is no shortage anymore.</ResponseField>
                 <ResponseField name="notes" type="string | null">Free text. On a corrected shift, `Corrección N: <reason>` from the last correction.</ResponseField>
-                <ResponseField name="withdrawals" type="object[]">`amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`) and `notes`.</ResponseField>
+                <ResponseField name="withdrawals" type="object[]">`amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`), `notes` and `source`: where the withdrawal came from. `SALES` = from the cash sales, `FUND` = from the opening float, `null` = not distinguished (v1, a withdrawal that predates this field, or a country without opening fund and sales kept apart). Not to be confused with `corrections[].source`.</ResponseField>
                 <ResponseField name="authorization" type="object | null">`approvedBy` and `approvedAt` of the reconciliation: who reported the shift (`terminal:<id>` from the POS, `user:<id>` from the Backoffice) and the reconciliation's time. Not the same as `cash.authorization` of [`store.register_closed`](/en/events/store-register-closed), which carries the user who generated the authorization code and when it was used.</ResponseField>
                 <ResponseField name="closeAuthorization" type="object | null">
                   The manager code the cashier used to **start closing** the register on Fire POS: `tokenId` (the code's id, never the code), `type` (`one_time`, a dynamic code, or `static`, the store's fixed code), `approvedBy` (who generated the code) and `approvedAt` (when it was used). It is the same `closeAuthorization` as in [`store.register_closed`](/en/events/store-register-closed). `null` when there was no code, when the shift was closed from the Backoffice, on v1 and on shifts reported before this field.
@@ -231,13 +232,14 @@ All amounts are in **decimal units of the currency** (`22.90`, not `229000`).
               "withdrawalsTotal": 1500.00,
               "changeOutsideDrawer": null,
               "systemCash": 1300.00,
+              "fundInSystemCash": 200.00,
               "declaredCash": 1295.00,
               "discrepancy": -5.00,
               "discrepancyType": "SHORTAGE",
               "reason": "COUNTING_ERROR",
               "notes": null,
               "withdrawals": [
-                { "amount": 1500.00, "category": "SAFE_DROP", "withdrawnAt": "2026-11-10T17:40:00Z", "authorizer": { "uid": "u-0007", "name": "Carlos Lima" }, "notes": null }
+                { "amount": 1500.00, "category": "SAFE_DROP", "withdrawnAt": "2026-11-10T17:40:00Z", "authorizer": { "uid": "u-0007", "name": "Carlos Lima" }, "notes": null, "source": null }
               ],
               "authorization": null,
               "closeAuthorization": { "tokenId": "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f", "type": "one_time", "approvedBy": "u-0007", "approvedAt": "2026-11-10T21:03:40Z" },
@@ -268,7 +270,8 @@ All amounts are in **decimal units of the currency** (`22.90`, not `229000`).
 ## How to read the response
 
 - **`summary.expectedCashSales` and the shifts do not have to add up.** The day's figure is the cash charged in the day; each shift's is the cash Fire attributed to that cashier and time window. Cashiers who did not close their shift, or a shift reported without a cashier, make them differ.
-- **Read `declaredCash` with `apiVersion`.** A v2 shift counts the whole drawer, float included; a v1 shift counts net of the float. `discrepancy` means the same thing in both.
+- **Read `declaredCash` with `fundInSystemCash`.** A v2 shift counts the drawer with the float that did not come out as a float withdrawal; a v1 shift counts net of the float (`fundInSystemCash: 0`). Counted sales are `declaredCash − fundInSystemCash` in both, and `discrepancy` means the same thing.
+- **Opening fund and sales kept apart.** In countries where the register close is two-step — today Ecuador and Colombia — the float comes out of the register before the count as a withdrawal with `source: "FUND"`, and what is counted is sales only. Do not infer it from the country: the float step can be skipped, so read `fundInSystemCash`. To tell sales handed over from float returned, filter withdrawals by `source`, not by `category`: both use `SAFE_DROP`. See [Two-step close](/en/events/store-register-closed#two-step-close).
 - **A missing card brand is not hidden.** If your POS sends `card.brand` empty, those payments show under `brand: null`.
 - **Change given outside the drawer is part of what is expected.** When a cashier gives change through a method configured for it (for example, Pago Móvil), `expectedCashSales` stays net of that change, and the shift brings it in `changeOutsideDrawer`:
 
@@ -357,6 +360,7 @@ What a close did not store, it does not show later. Fire does **not** rebuild it
 - Days grouped only by processor come back with `processors: null`, and `method` holds the code they were grouped by.
 - Days closed before card brands and cash handed over were recorded come back with `brands: null` and `cash: null`.
 - v1 shifts come back with `withdrawalsTotal: 0`, and `openingBalance` only when the POS sent it (informational).
+- Withdrawals that predate opening fund and sales kept apart come back with `source: null`.
 - Days without a cash summary come back with `unreconciledOperators: null`, `shifts: []` and the shift counts and amounts of `summary` at `0` (`expectedCashSales` still comes from the payments).
 - On days closed before the snapshot saved the whole shift, `shifts` may come back empty (`[]`) even though `summary` and `unreconciledOperators` are complete.
 - Shifts reported before `closeAuthorization` existed come back with `closeAuthorization: null`, and corrections made before `source` and `afterDayClose`, with those fields as `null`.

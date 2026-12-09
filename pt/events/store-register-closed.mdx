@@ -33,6 +33,8 @@ A sessão de caixa (`registerSessionId`), o dia de negócio ao qual pertence, o 
 
 **`cash` usa os mesmos nomes que `cash.shifts[]` de [Fechamento do dia](/pt/api-reference/business-day-close)** — `openingBalance`, `expectedCashSales`, `withdrawalsTotal`, `changeOutsideDrawer`, `systemCash`, `declaredCash`, `discrepancy`, `discrepancyType`, `reason`, `notes`, `authorization`, `withdrawals` — assim você cruza o evento e a API campo a campo. `registerSessionId` é o `shifts[].sessionExternalId` desse mesmo caixa na API.
 
+`cash.fundInSystemCash` e o `source` de cada sangria também vêm na API. Veja [Fechamento em duas etapas](#fechamento-em-duas-etapas).
+
 Todos os valores de `cash` vêm **em decimais, na moeda da loja** (`cash.currency`): `725.50`, não `72550`.
 
 ## Exemplo — payload
@@ -74,6 +76,7 @@ Todos os valores de `cash` vêm **em decimais, na moeda da loja** (`cash.currenc
         ]
       },
       "systemCash": 725.50,
+      "fundInSystemCash": 50.00,
       "declaredCash": 725.50,
       "discrepancy": 0.00,
       "discrepancyType": "MATCH",
@@ -86,7 +89,8 @@ Todos os valores de `cash` vêm **em decimais, na moeda da loja** (`cash.currenc
           "category": "BANK_DEPOSIT",
           "withdrawnAt": "2026-11-19T16:30:00.000Z",
           "authorizer": { "uid": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "name": "Luis Gómez" },
-          "notes": null
+          "notes": null,
+          "source": null
         }
       ]
     },
@@ -117,6 +121,47 @@ O envelope `event` é o mesmo de todos os outros eventos — veja [Visão geral 
 
 <Note>
   **Alguns valores podem diferir entre os dois.** No evento, `systemCash` e `expectedCashSales` são os valores que ficaram ao fechar o caixa — o que viu quem fechou. Na API são os que a conciliação recalculou. `postClose` é calculado ao emitir o evento, e um turno reportado depois do fechamento do dia não aparece na API, porque a API lê a conferência que ficou ao fechar o dia. `authorization` significa algo diferente em cada um (veja o campo abaixo). E se o fechamento foi corrigido, a API já traz o valor contado corrigido, enquanto este evento mantém o valor contado no fechamento: a correção chega em [`store.register_close_corrected`](/pt/events/store-register-close-corrected).
+</Note>
+
+## Fechamento em duas etapas
+
+Nos países com **fundo e venda separados** — hoje Equador e Colômbia —, o POS tira o fundo do caixa antes da contagem e o registra como uma sangria com `source: "FUND"`. O valor contado é então só venda. `systemCash` é calculado igual a sempre: o fundo entra por `openingBalance` e sai por `withdrawals`. `fundInSystemCash` diz quanto fundo ficou dentro do que deveria haver: `0` se saiu inteiro.
+
+A venda que ficou na gaveta é o valor contado menos o fundo que ele traz. Com um caixa que confere e todas as sangrias com origem:
+
+```text
+venda contada = declaredCash − fundInSystemCash
+venda contada + Σ withdrawals[source = SALES] = expectedCashSales + changeOutsideDrawer.amount
+```
+
+Exemplo: um caixa abriu com 20.00 e vendeu 11.96 em dinheiro. Durante o turno saíram 5.00 da venda e 5.00 do fundo, e ao fechar saíram os 15.00 de fundo que restavam.
+
+```json
+"cash": {
+  "currency": "USD",
+  "openingBalance": 20.00,
+  "expectedCashSales": 11.96,
+  "withdrawalsTotal": 25.00,
+  "changeOutsideDrawer": null,
+  "systemCash": 6.96,
+  "fundInSystemCash": 0.00,
+  "declaredCash": 6.96,
+  "discrepancy": 0.00,
+  "discrepancyType": "MATCH",
+  "withdrawals": [
+    { "amount": 5.00, "category": "SAFE_DROP", "source": "SALES", "withdrawnAt": "2026-12-08T19:00:38.181Z" },
+    { "amount": 5.00, "category": "SAFE_DROP", "source": "FUND", "withdrawnAt": "2026-12-08T19:01:31.898Z" },
+    { "amount": 15.00, "category": "SAFE_DROP", "source": "FUND", "withdrawnAt": "2026-12-08T19:08:00.818Z" }
+  ]
+}
+```
+
+O exemplo deixa de fora `authorizer`, `notes` e o resto de `cash` para que a conta fique visível: 6.96 − 0.00 + 5.00 = 11.96. Nos demais países nada muda: `declaredCash` continua trazendo o fundo, `fundInSystemCash` é o fundo (ou `systemCash`, se as sangrias levaram parte dele) e as sangrias chegam com `source: null`.
+
+A retirada de fundo usa a categoria `SAFE_DROP`, a mesma de um depósito de venda no cofre. Para separar a venda entregue do fundo devolvido, filtre por `source`, não por `category`.
+
+<Note>
+  O POS não obriga a retirar o fundo: se essa etapa não puder ser concluída, o operador fecha contando tudo. Para saber quanto fundo `declaredCash` traz, não olhe o país: leia `fundInSystemCash`. Se for `0`, o valor contado é só venda. Não o calcule subtraindo de `openingBalance` as retiradas de fundo: sangrias sem origem podem ter levado parte do fundo, e `fundInSystemCash` já leva isso em conta.
 </Note>
 
 ## Referência de `data.*`
@@ -173,7 +218,7 @@ O envelope `event` é o mesmo de todos os outros eventos — veja [Visão geral 
   <Expandable title="cash">
     <ResponseField name="currency" type="string">Código ISO 4217 de todos os valores de `cash` — a moeda da loja.</ResponseField>
     <ResponseField name="openingBalance" type="number">Fundo com que o caixa foi aberto.</ResponseField>
-    <ResponseField name="expectedCashSales" type="number">Vendas em dinheiro do turno segundo o Fire, líquidas do troco.</ResponseField>
+    <ResponseField name="expectedCashSales" type="number">Vendas em dinheiro do turno segundo o Fire, líquidas do troco: sem o fundo e **sem subtrair as sangrias**. Não é o que deveria haver na gaveta: isso é `systemCash`.</ResponseField>
     <ResponseField name="withdrawalsTotal" type="number">Soma de `withdrawals[].amount`.</ResponseField>
     <ResponseField name="changeOutsideDrawer" type="object | null">
       Troco dado ao cliente **por um meio fora do caixa** — por exemplo, Pago Móvil — em vez de cédulas da gaveta. O Fire registra a venda em dinheiro líquida do troco, mas esse dinheiro ficou na gaveta, então ele é somado a `systemCash`. `null` se não houve, igual a `shifts[].changeOutsideDrawer` da API.
@@ -191,7 +236,8 @@ O envelope `event` é o mesmo de todos os outros eventos — veja [Visão geral 
     <ResponseField name="systemCash" type="number">
       O que deveria haver na gaveta: `openingBalance + expectedCashSales + changeOutsideDrawer.amount − withdrawalsTotal` (`0` se `changeOutsideDrawer` é `null`), como ficou ao fechar o caixa.
     </ResponseField>
-    <ResponseField name="declaredCash" type="number">O valor contado na gaveta, com o fundo dentro.</ResponseField>
+    <ResponseField name="fundInSystemCash" type="number | null">Quanto de `systemCash` é fundo de abertura: `openingBalance` menos as sangrias com `source: "FUND"`, com teto em `systemCash` e nunca negativo. `0` = o fundo saiu inteiro e o valor contado é só venda. Nos países sem fundo e venda separados é o fundo inteiro, como sempre. A venda contada é `declaredCash − fundInSystemCash`; com uma falta maior que a venda, dá negativa. `null` se não foi possível ler o detalhe das sangrias (`withdrawals` chega `[]` com `withdrawalsTotal` maior que 0). Mesmo valor que `shifts[].fundInSystemCash` da API.</ResponseField>
+    <ResponseField name="declaredCash" type="number">O valor contado na gaveta, com o fundo que não saiu como retirada de fundo (`fundInSystemCash`). No fechamento de uma etapa traz o fundo dentro. No [fechamento em duas etapas](#fechamento-em-duas-etapas) o fundo já saiu como sangria, então é só a venda que resta.</ResponseField>
     <ResponseField name="discrepancy" type="number">`declaredCash − systemCash`. Negativo = falta.</ResponseField>
     <ResponseField name="discrepancyType" type="string">`MATCH`, `SHORTAGE` ou `OVERAGE` — os mesmos valores da API.</ResponseField>
     <ResponseField name="reason" type="string | null">
@@ -202,7 +248,9 @@ O envelope `event` é o mesmo de todos os outros eventos — veja [Visão geral 
       O código do gerente que **autorizou a falta** no fechamento, no formato de [autorização](#autorizações): `tokenId`, `type`, `approvedBy` (quem gerou o código) e `approvedAt` (quando foi usado). `null` se não houve autorização — sempre nos fechamentos pelo Backoffice. **Não é o mesmo que `shifts[].authorization`** da API, que traz quem reportou a conciliação (`terminal:<id>` ou `user:<id>`) e a hora da conciliação.
     </ResponseField>
     <ResponseField name="withdrawals" type="object[]">
-      Sangrias do turno, com a mesma forma que `shifts[].withdrawals[]`: `amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`) e `notes`. `[]` se não houve.
+      Sangrias do turno, com a mesma forma que `shifts[].withdrawals[]`: `amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`), `notes` e `source`. `[]` se não houve.
+
+      `source` diz de onde saiu a sangria: `SALES` (da venda em dinheiro), `FUND` (do fundo com que o caixa abriu; a retirada de fundo do fechamento em duas etapas é desta origem) ou `null` (sem distinguir: a loja é de um país sem fundo e venda separados, ou a sangria é anterior a este dado). Mesmo campo em `shifts[].withdrawals[]` da API.
     </ResponseField>
   </Expandable>
 </ResponseField>
@@ -256,6 +304,7 @@ async function onRegisterClosed(data) {
 - **`businessDayDate` é o dia em que o caixa foi aberto, não o dia em que fechou.** Um caixa fechado depois da meia-noite pertence ao dia anterior. Se esse dia já estava fechado, `postClose` é `true`.
 - **`expectedCashSales` não inclui o troco dado fora do caixa.** Some `changeOutsideDrawer.amount` quando não é `null` — ou leia direto `systemCash`, que já o traz.
 - **Os valores são decimais em `cash.currency`.** Não vêm escalados ×100 nem ×10000 como outros valores do Fire.
+- **Dar por certo que `declaredCash` traz o fundo.** Onde o fechamento é em duas etapas, o fundo sai antes da contagem. Leia `fundInSystemCash`: veja [Fechamento em duas etapas](#fechamento-em-duas-etapas).
 - **Tratar este evento como definitivo.** Um fechamento pode ser corrigido depois. Se o valor contado vigente importa para você, escute também [`store.register_close_corrected`](/pt/events/store-register-close-corrected) e não sobrescreva uma correção quando chegar uma retentativa deste evento.
 
 ## Relacionados
