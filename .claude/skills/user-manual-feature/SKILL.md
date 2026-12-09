@@ -1,6 +1,6 @@
 ---
 name: user-manual-feature
-description: Documentar un feature del backoffice en el manual de usuario (User manuals), en EN/ES/PT y con capturas de pantalla reales. Usar siempre que haya que explicar una pantalla a quien opera el negocio — antes de crear o editar cualquier archivo en en|es|pt/manuals/. Cubre estructura del documento, generación de capturas por script, navegación y verificación.
+description: Documentar un feature del backoffice en el manual de usuario (User manuals), en EN/ES/PT y con capturas de pantalla reales. Usar siempre que haya que explicar una pantalla a quien opera el negocio — antes de crear o editar cualquier archivo en en|es|pt/manuals/. Cubre el inventario de lo que ya existe (páginas, imágenes y ramas sin fusionar, con pregunta a la persona si se solapa), estructura del documento, capturas por script y su manifiesto, navegación y verificación.
 ---
 
 # Documentar un feature en el manual de usuario
@@ -21,6 +21,63 @@ PR o en el issue, con el motivo: así la decisión se puede revisar.
 
 Cuando sale una pantalla nueva o cambia lo que hace, su manual se escribe o actualiza en el
 mismo trabajo, y el cambio se anuncia en el changelog con su público (ver `changelog-entry`).
+
+## Antes de escribir: inventario de lo que ya existe
+
+Este manual se escribió a mano, por varias personas y en varias ramas. Antes de crear o editar
+una página hay que saber qué hay ya de esa pantalla; si no, se escribe una página sobre otra.
+
+```bash
+git fetch origin
+node .claude/skills/user-manual-feature/manual-check.mjs find "<título EN de la pantalla>" <slug> "<texto de la interfaz>" <concepto>
+```
+
+Los términos son los nombres con los que alguien pudo haberla documentado: el título en inglés
+como sale en el menú, el slug probable, la ruta en la app, dos o tres textos de la interfaz y el
+concepto del negocio (por ejemplo `"Menu policies" menu-policies NCM`). La salida lista:
+
+- **■ páginas con el término en su ruta:** candidatas a ser LA página de la pantalla;
+- **□ páginas que solo lo mencionan:** candidatas a solaparse, con las líneas donde lo hacen;
+- las carpetas de imágenes y si tienen manifiesto de capturas;
+- **las ramas sin fusionar que tocan esos archivos:** un manual puede estar escrito y no estar
+  en `main`. Si hay una, se lee su versión (`git show origin/<rama>:<archivo>`) y su PR antes de
+  decidir, y el trabajo nuevo sale de esa rama o espera a que se fusione;
+- la navegación y el changelog.
+
+Con eso, y **leyendo las páginas que salieron**, el caso se clasifica en uno de cuatro:
+
+| Caso | Señal | Qué se hace |
+|---|---|---|
+| **Manual nuevo** | Ninguna página ■ ni rama viva; las □ no explican la pantalla | Página nueva, con las 11 secciones |
+| **Actualización** | Hay página ■ y lo que dice sigue siendo cierto | Se edita esa página: secciones nuevas donde corresponden, sin rehacer lo que ya está |
+| **Contradicción** | Hay página ■ y afirma algo que el código ya no hace | Se corrige la afirmación y se anota en el PR qué cambió |
+| **Solapamiento** | Otra página (□) ya explica el mismo concepto, o parte | Se decide con la persona dónde vive la explicación; la otra página enlaza, no repite |
+
+### Preguntar antes de decidir
+
+El inventario encuentra coincidencias de texto; no sabe si dos páginas hablan de lo mismo. Si
+el caso no es evidente, **se le pregunta a la persona antes de escribir**, con el hallazgo
+concreto y una recomendación:
+
+> `products.mdx` ya explica NCM como la categoría fiscal del producto en Brasil
+> (es:345), y `fiscal-configuration.mdx` lo define (es:26). Lo nuevo es exigir NCM desde
+> Políticas de menú. ¿Es el mismo NCM y la política solo lo exige (entonces se enlaza a esas
+> páginas), o es un dato distinto que hay que explicar aparte?
+
+Se pregunta siempre que: hay más de una página ■; una página □ dedica una sección entera al
+concepto; hay una rama viva de otra persona sobre la misma página; o lo que la página afirma y lo
+que el código hace no coinciden y no está claro cuál es el error.
+
+El resultado del inventario (caso, páginas afectadas, lo que se preguntó y la respuesta) va en
+la descripción del PR.
+
+### Contrastar una página existente con el código
+
+En una actualización, cada afirmación de la página sobre el comportamiento se comprueba contra
+el código de la pantalla en el repositorio de la app (o contra el briefing, si lo hay), leído sin
+cambiar de rama (`git -C <repo de la app> show <rama>:<ruta>`). Lo que ya no es cierto se
+corrige en los tres idiomas. Lo que no se puede comprobar se pregunta; no se deja ni se borra por
+suposición.
 
 ## Antes de escribir: usá el producto
 
@@ -71,7 +128,29 @@ En este orden. Cada sección tiene un motivo:
 
 Las capturas se generan con un **script Playwright reproducible** que vive en el repo de la app
 (`XMART_BACKOFFICE`), no acá: cuando la pantalla cambie se vuelve a correr y las imágenes quedan
-al día solas. Base para copiar: `scripts/docs/capture-price-list-screenshots.ts`.
+al día. Allá el método es el skill `.claude/skills/docs-screenshots`, sobre la base común
+`scripts/docs/lib/capture-kit.ts`: no se copia un script viejo.
+
+**Las capturas se piden, no se improvisan acá.** Lo que esta sesión le entrega a la sesión de la
+app es la lista de lo que el texto necesita mostrar (estado y para qué sección); lo que recibe es
+la tabla de capturas (archivo, estado, cómo se llega) y las imágenes en disco.
+
+### El manifiesto de capturas
+
+Cada carpeta de imágenes generada con la base común trae un `manifest.json` (Mintlify no lo
+publica: está en `.mintignore`). Dice de qué pantalla y ruta son las imágenes, qué script las
+produce, de qué datos dependen y, por captura, qué estado muestra, si salió bien, falló o se
+omitió, y de qué commit del código es la imagen.
+
+- Antes de describir una imagen, leer su `state` en el manifiesto y **abrir la imagen**.
+- Una captura `skipped` es un estado que el ambiente no pudo mostrar: el texto no promete una
+  imagen que no existe.
+- **Un archivo que el manual ya cita conserva su nombre.** Si la pantalla cambió, la imagen se
+  rehace con el mismo nombre; no se renumera, porque los tres idiomas y otras páginas la citan.
+- Una carpeta sin manifiesto se capturó a mano o con un script anterior: sus imágenes valen,
+  pero nadie sabe de qué código son. Si la pantalla cambió, se piden de nuevo.
+- Una página puede citar imágenes de la carpeta de otra (Políticas de menú usa tres de
+  `products/`). Antes de pedir que se rehaga o se borre una imagen, buscar quién más la cita.
 
 Las imágenes salen a `images/manuals/{grupo}/{slug}/NN-nombre.png` **de este repo** (el script
 recibe la ruta por `DOCS_REPO_PATH` o `--out`).
@@ -155,6 +234,9 @@ for l in en es pt; do
 done
 ```
 
+- [ ] `node .claude/skills/user-manual-feature/manual-check.mjs check {grupo}/{slug}` sin errores,
+      y cada aviso leído (imagen sin script, captura omitida, imagen que nadie cita).
+- [ ] El inventario y su caso (nuevo, actualización, contradicción, solapamiento) están en el PR.
 - [ ] Las tres URLs responden 200.
 - [ ] Paridad estructural entre idiomas (el conteo de arriba).
 - [ ] Todas las imágenes referenciadas existen en disco.
