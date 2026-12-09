@@ -58,7 +58,7 @@ test('falta un idioma, falta en la navegación y la estructura difiere', () => {
   assert.deepEqual(result.errors, [
     'es: la página no está en docs.json',
     'falta pt/manuals/backoffice/menu-policies.mdx',
-    'secciones distintas entre idiomas: en 2 · es 3',
+    'secciones: no coinciden entre idiomas (en 2 · es 3)',
   ])
 })
 
@@ -66,9 +66,11 @@ test('los idiomas citan imágenes distintas, o una que no existe', () => {
   const en = parsePage(page([A, B]))
   const es = parsePage(page([A]))
   const result = checkPage('p/s', { en, es, pt: en }, ctx({ imageExists: src => src !== B }))
-  assert.ok(result.errors.includes('capturas distintas entre idiomas: en 2 · es 1 · pt 2'))
+  assert.ok(result.errors.includes('capturas: no coinciden entre idiomas (en 2 · es 1 · pt 2)'))
   assert.ok(result.errors.includes('imágenes distintas entre en y es: solo en politica-listado.png'))
   assert.ok(result.errors.includes(`imagen citada que no existe: ${B}`))
+  // `pt` coincide con `en`: no debe salir un aviso de «otro orden» por culpa de `es`.
+  assert.deepEqual(result.warnings, [])
 })
 
 test('con manifiesto avisa de la imagen sin script y de la captura que falló', () => {

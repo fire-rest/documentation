@@ -69,7 +69,7 @@ export function checkPage(page, byLang, ctx) {
     const counts = present.map(lang => `${lang} ${byLang[lang][key]}`)
     if (new Set(present.map(lang => byLang[lang][key])).size > 1) {
       const label = { sections: 'secciones', frames: 'capturas', accordions: 'acordeones' }[key]
-      errors.push(`${label} distintas entre idiomas: ${counts.join(' · ')}`)
+      errors.push(`${label}: no coinciden entre idiomas (${counts.join(' · ')})`)
     }
   }
 
@@ -79,6 +79,8 @@ export function checkPage(page, byLang, ctx) {
     const base = byLang[present[0]].images
     for (const lang of present.slice(1)) {
       const other = byLang[lang].images
+      // Este par coincide: el que difiere es otro idioma.
+      if (other.join('\n') === base.join('\n')) continue
       const onlyBase = base.filter(src => !other.includes(src))
       const onlyOther = other.filter(src => !base.includes(src))
       if (onlyBase.length || onlyOther.length) {
