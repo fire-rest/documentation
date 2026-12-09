@@ -33,6 +33,8 @@ The register session (`registerSessionId`), the business day it belongs to, timi
 
 **`cash` uses the same names as `cash.shifts[]` of [Business day close](/en/api-reference/business-day-close)** — `openingBalance`, `expectedCashSales`, `withdrawalsTotal`, `changeOutsideDrawer`, `systemCash`, `declaredCash`, `discrepancy`, `discrepancyType`, `reason`, `notes`, `authorization`, `withdrawals` — so you can match the event and the API field by field. `registerSessionId` is the `shifts[].sessionExternalId` of that same register in the API.
 
+`cash.fundInSystemCash` and the `source` of each withdrawal also come in the API. See [Two-step close](#two-step-close).
+
 All `cash` amounts are **decimals in the store's currency** (`cash.currency`): `725.50`, not `72550`.
 
 ## Example — payload
@@ -74,6 +76,7 @@ All `cash` amounts are **decimals in the store's currency** (`cash.currency`): `
         ]
       },
       "systemCash": 725.50,
+      "fundInSystemCash": 50.00,
       "declaredCash": 725.50,
       "discrepancy": 0.00,
       "discrepancyType": "MATCH",
@@ -86,7 +89,8 @@ All `cash` amounts are **decimals in the store's currency** (`cash.currency`): `
           "category": "BANK_DEPOSIT",
           "withdrawnAt": "2026-11-19T16:30:00.000Z",
           "authorizer": { "uid": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "name": "Luis Gómez" },
-          "notes": null
+          "notes": null,
+          "source": null
         }
       ]
     },
@@ -117,6 +121,47 @@ The `event` envelope is the same as on every other event — see [Events overvie
 
 <Note>
   **Some values can differ between the two.** In the event, `systemCash` and `expectedCashSales` are the values pinned when the register closed — what whoever closed it saw. In the API they are the ones the reconciliation recalculated. `postClose` is computed when the event is emitted, and a shift reported after the business day closed does not appear in the API, because the API reads the cash count saved when the day closed. `authorization` means something different in each one (see the field below). And if the close was corrected, the API already has the corrected count, while this event keeps the count from the close: the correction arrives in [`store.register_close_corrected`](/en/events/store-register-close-corrected).
+</Note>
+
+## Two-step close
+
+In countries with **opening fund and sales kept apart** — today Ecuador and Colombia — the POS takes the float out of the register before the count and records it as a withdrawal with `source: "FUND"`. What is counted is then sales only. `systemCash` is calculated the same as always: the float comes in through `openingBalance` and goes out through `withdrawals`. `fundInSystemCash` says how much float is left inside what should be in the drawer: `0` when it came out in full.
+
+The sales left in the drawer are what was counted minus the float it includes. With a register that balances and every withdrawal carrying a source:
+
+```text
+counted sales = declaredCash − fundInSystemCash
+counted sales + Σ withdrawals[source = SALES] = expectedCashSales + changeOutsideDrawer.amount
+```
+
+Example: a register opened with 20.00 and sold 11.96 in cash. During the shift 5.00 came out of the sales and 5.00 out of the float, and at the close the 15.00 of float that was left came out.
+
+```json
+"cash": {
+  "currency": "USD",
+  "openingBalance": 20.00,
+  "expectedCashSales": 11.96,
+  "withdrawalsTotal": 25.00,
+  "changeOutsideDrawer": null,
+  "systemCash": 6.96,
+  "fundInSystemCash": 0.00,
+  "declaredCash": 6.96,
+  "discrepancy": 0.00,
+  "discrepancyType": "MATCH",
+  "withdrawals": [
+    { "amount": 5.00, "category": "SAFE_DROP", "source": "SALES", "withdrawnAt": "2026-12-08T19:00:38.181Z" },
+    { "amount": 5.00, "category": "SAFE_DROP", "source": "FUND", "withdrawnAt": "2026-12-08T19:01:31.898Z" },
+    { "amount": 15.00, "category": "SAFE_DROP", "source": "FUND", "withdrawnAt": "2026-12-08T19:08:00.818Z" }
+  ]
+}
+```
+
+The example leaves out `authorizer`, `notes` and the rest of `cash` so the arithmetic is visible: 6.96 − 0.00 + 5.00 = 11.96. In the other countries nothing changes: `declaredCash` still includes the float, `fundInSystemCash` is the float (or `systemCash`, if withdrawals took part of it) and withdrawals arrive with `source: null`.
+
+The float withdrawal uses the `SAFE_DROP` category, the same as a sales drop to the safe. To tell sales handed over from float returned, filter by `source`, not by `category`.
+
+<Note>
+  The POS does not force the float withdrawal: if that step cannot be completed, the cashier closes by counting everything. To know how much float `declaredCash` includes, do not look at the country: read `fundInSystemCash`. If it is `0`, what was counted is sales only. Do not compute it by subtracting the float withdrawals from `openingBalance`: withdrawals without a source may have taken part of the float, and `fundInSystemCash` already accounts for that.
 </Note>
 
 ## `data.*` reference
@@ -173,7 +218,7 @@ The `event` envelope is the same as on every other event — see [Events overvie
   <Expandable title="cash">
     <ResponseField name="currency" type="string">ISO 4217 code of every amount in `cash` — the store's currency.</ResponseField>
     <ResponseField name="openingBalance" type="number">Float the register was opened with.</ResponseField>
-    <ResponseField name="expectedCashSales" type="number">Cash sales of the shift according to Fire, net of the change.</ResponseField>
+    <ResponseField name="expectedCashSales" type="number">Cash sales of the shift according to Fire, net of the change: without the float and **without subtracting withdrawals**. It is not what should be in the drawer: that is `systemCash`.</ResponseField>
     <ResponseField name="withdrawalsTotal" type="number">Sum of `withdrawals[].amount`.</ResponseField>
     <ResponseField name="changeOutsideDrawer" type="object | null">
       Change handed to customers **through a payment method outside the drawer** — for example, Pago Móvil — instead of bills from the drawer. Fire records the cash sale net of the change, but that cash stayed in the drawer, so it is added to `systemCash`. `null` when there was none, as in `shifts[].changeOutsideDrawer` of the API.
@@ -191,7 +236,8 @@ The `event` envelope is the same as on every other event — see [Events overvie
     <ResponseField name="systemCash" type="number">
       What should be in the drawer: `openingBalance + expectedCashSales + changeOutsideDrawer.amount − withdrawalsTotal` (`0` when `changeOutsideDrawer` is `null`), as pinned when the register closed.
     </ResponseField>
-    <ResponseField name="declaredCash" type="number">What was counted in the drawer, float included.</ResponseField>
+    <ResponseField name="fundInSystemCash" type="number | null">How much of `systemCash` is opening float: `openingBalance` minus the withdrawals with `source: "FUND"`, capped at `systemCash` and never negative. `0` = the float came out in full and what was counted is sales only. In countries without opening fund and sales kept apart it is the whole float, as always. Counted sales are `declaredCash − fundInSystemCash`; with a shortage larger than the sales, they come out negative. `null` when the withdrawal detail could not be read (`withdrawals` arrives `[]` with `withdrawalsTotal` above 0). Same value as `shifts[].fundInSystemCash` in the API.</ResponseField>
+    <ResponseField name="declaredCash" type="number">What was counted in the drawer, with the float that did not come out as a float withdrawal (`fundInSystemCash`). In the one-step close it includes the float. In the [two-step close](#two-step-close) the float has already come out as a withdrawal, so it is only the sales left.</ResponseField>
     <ResponseField name="discrepancy" type="number">`declaredCash − systemCash`. Negative = shortage.</ResponseField>
     <ResponseField name="discrepancyType" type="string">`MATCH`, `SHORTAGE` or `OVERAGE` — the same values as the API.</ResponseField>
     <ResponseField name="reason" type="string | null">
@@ -202,7 +248,9 @@ The `event` envelope is the same as on every other event — see [Events overvie
       The manager code that **authorized the shortage** at close, in the [authorization](#authorizations) shape: `tokenId`, `type`, `approvedBy` (who generated the code) and `approvedAt` (when it was used). `null` when there was no authorization — always on Backoffice closes. **Not the same as `shifts[].authorization`** in the API, which carries who reported the reconciliation (`terminal:<id>` or `user:<id>`) and the reconciliation's time.
     </ResponseField>
     <ResponseField name="withdrawals" type="object[]">
-      Withdrawals of the shift, same shape as `shifts[].withdrawals[]`: `amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`) and `notes`. `[]` when there were none.
+      Withdrawals of the shift, same shape as `shifts[].withdrawals[]`: `amount`, `category` (`SAFE_DROP`, `BANK_DEPOSIT`, `PAID_OUT`, `PETTY_CASH`, `TIP_OUT`, `SHIFT_HANDOVER`, `OTHER`), `withdrawnAt`, `authorizer` (`uid`, `name`), `notes` and `source`. `[]` when there were none.
+
+      `source` says where the withdrawal came from: `SALES` (from the cash sales), `FUND` (from the float the register opened with; the float withdrawal of the two-step close has this source) or `null` (not distinguished: the store is in a country without opening fund and sales kept apart, or the withdrawal predates this field). Same field in `shifts[].withdrawals[]` of the API.
     </ResponseField>
   </Expandable>
 </ResponseField>
@@ -256,6 +304,7 @@ async function onRegisterClosed(data) {
 - **`businessDayDate` is the day the register was opened, not the day it closed.** A register closed after midnight belongs to the previous day. If that day was already closed, `postClose` is `true`.
 - **`expectedCashSales` does not include the change given outside the drawer.** Add `changeOutsideDrawer.amount` when it is not `null` — or just read `systemCash`, which already has it.
 - **Amounts are decimals in `cash.currency`.** They are not scaled ×100 or ×10000 like other Fire amounts.
+- **Assuming `declaredCash` includes the float.** Where the close is two-step, the float comes out before the count. Read `fundInSystemCash`: see [Two-step close](#two-step-close).
 - **Treating this event as final.** A close can be corrected later. If you care about the current counted cash, also listen to [`store.register_close_corrected`](/en/events/store-register-close-corrected), and don't overwrite a correction when a retry of this event reaches you.
 
 ## Related
