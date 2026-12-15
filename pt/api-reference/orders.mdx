@@ -369,7 +369,7 @@ authMethod: "bearer"
       <Expandable title="paymentMethods[n]">
         <ParamField body="processor" type="string">Nome do processador de pagamento (ex.: `Kushki`, `Efectivo`).</ParamField>
         <ParamField body="currencyCode" type="string">Código da moeda.</ParamField>
-        <ParamField body="paymentMethodCode" type="string">Código do método de pagamento. Use `AGGREGATOR_DISCOUNT` quando o agregador cobre um desconto promocional e reembolsa o estabelecimento — sempre combinado com `transactionType: "BENEFIT"`. Consulte [Descontos do agregador](#descontos-do-agregador).</ParamField>
+        <ParamField body="paymentMethodCode" type="string">Código do método de pagamento. Use `AGGREGATOR_DISCOUNT` para a parte do pedido que o agregador paga — sempre combinado com `transactionType: "BENEFIT"`. Consulte [Descontos do agregador](#descontos-do-agregador).</ParamField>
         <ParamField body="transactionType" type="string">Tipo de transação. Valores comuns: `ONLINE`, `CREDIT`, `CASH`. Use `BENEFIT` quando `paymentMethodCode` for `AGGREGATOR_DISCOUNT`.</ParamField>
         <ParamField body="transactionId" type="string">Identificador da transação.</ParamField>
         <ParamField body="transactionStatus" type="string">Status da transação (ex.: `APPROVED`).</ParamField>
@@ -641,14 +641,19 @@ Distribuição completa para este exemplo (todos os 7 modificadores):
 
 ## Descontos do agregador
 
-Quando a plataforma do agregador aplica um desconto, declara sua parte como uma entrada adicional em `payments.paymentMethods[]`. `payments.discounts[]` pode vir preenchido ou vazio: o Fire não o subtrai.
+Em um pedido de agregador há duas coisas diferentes que não se misturam:
 
-Modele como uma entrada adicional em `payments.paymentMethods[]`:
+| | O que é | Onde vai | Efeito em `payments.totals[0].total` |
+|---|---|---|---|
+| **Desconto que baixa o preço** | O produto ou o pedido custam menos | `discountsValue` das linhas ou de `payments.totals[0]`; pode ser descrito em `payments.discounts[]` | Baixa: o total já chega com desconto |
+| **Parte que o agregador paga** | O cliente paga menos porque o agregador cobre uma parte | Um pagamento em `payments.paymentMethods[]` com `paymentMethodCode: "AGGREGATOR_DISCOUNT"` | Nenhum: é mais um pagamento, como o cartão do cliente |
 
-| Quem paga | O quê | Como modelar |
-|---|---|---|
-| Cliente | Produtos + frete + cobranças extras − desconto do agregador | `paymentMethods[n]` com o código de pagamento real (`CREDIT`, `CASH`, etc.) |
-| Agregador | Valor do desconto (reembolso ao estabelecimento) | `paymentMethods[n]` com `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
+Os dois podem vir no mesmo pedido, com valores diferentes. O Fire não subtrai `payments.discounts[]` de novo nem subtrai o pagamento `AGGREGATOR_DISCOUNT` do total.
+
+| Pagador | Como modelar |
+|---|---|
+| Cliente | `paymentMethods[n]` com o código de pagamento real (`CREDIT`, `CASH`, etc.) |
+| Agregador | `paymentMethods[n]` com `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
 
 ### Campos obrigatórios na entrada `AGGREGATOR_DISCOUNT`
 
@@ -659,20 +664,23 @@ Modele como uma entrada adicional em `payments.paymentMethods[]`:
 | `transactionType` | `"BENEFIT"` |
 | `transactionStatus` | `"APPROVED"` |
 | `card` | `null` |
-| `totalBill` | Valor do desconto |
+| `totalBill` | O que o agregador cobre |
 
 ### Regra de saldo
 
-A soma de **todos** os `paymentMethods[].totalBill` — incluindo a entrada `AGGREGATOR_DISCOUNT` — deve ser igual ao valor cobrado pelos produtos mais frete e cobranças extras:
+A soma de **todos** os pagamentos —os do cliente e a entrada `AGGREGATOR_DISCOUNT`— é igual ao valor cobrado pelos produtos mais frete e cobranças extras:
 
 ```
 SUM(paymentMethods[].totalBill)
   = payments.totals[0].total
-  + SUM(payments.extraCharges[].total)
   + SUM(payments.shippingCost[].total)
+  + SUM(payments.extraCharges[].total)
 ```
 
-`payments.discounts[]` pode vir com o desconto do pedido além da entrada `AGGREGATOR_DISCOUNT`, e os valores podem não coincidir. O Fire não subtrai essa lista de novo: `payments.totals[0].total` já é o valor cobrado pelos produtos, após todos os descontos.
+- **Com um desconto que baixa o preço:** produtos 113.20 com um desconto de 20.00 → `totals[0].total` **93.20**; cobranças extras 2.20. O cliente paga 75.40 e o agregador 20.00: 75.40 + 20.00 = **95.40** = 93.20 + 2.20.
+- **Sem desconto que baixe o preço:** `totals[0].total` 35.55 + frete 8.99 + cobranças extras 0.99 = **45.53** = cliente 35.53 + agregador 10.00.
+
+Se a soma não fecha, o Fire registra como observação; não rejeita o pedido por isso.
 
 ## Comissão do intermediador
 
@@ -1009,7 +1017,7 @@ O que a Fire faz com cada pedido:
 }
 ```
 
-```json Desconto do agregador (iFood reembolsa BRL 1.00)
+```json Desconto do agregador (iFood cobre BRL 1.00)
 {
   "orderId": "AGG-DISC-IFOOD-001",
   "source": "Aggregator",
@@ -1151,7 +1159,7 @@ Notas de cálculo:
 - **Entrega simples:** 8.99 + 1.73 = **10.72**.
 - **Desconto na linha:** 10% sobre 15.00 → IVA sobre 13.50 → produto **15.12**; frete 3.50 + IVA 12% = **3.92**; **15.12 + 3.92 = 19.04**.
 - **Vários produtos + promo:** a promo de **2.00** (sem imposto) vai na linha dos hambúrgueres, na forma recomendada: base 23.04 − 2.00 = 21.04, IVA 12% **2.52**, linha **23.56**; + bebida **5.00** = **28.56** cobrado pelos produtos (= `totals[0].total`); + frete **3.50** = **32.06** pago.
-- **Desconto do agregador:** produtos **29.80** + embalagem **0.99** + frete **8.90** = **39.69** bruto; cliente paga **38.69** (CREDIT) + agregador reembolsa **1.00** (AGGREGATOR_DISCOUNT) = **39.69** ✓. Neste exemplo `payments.discounts` vai vazio; pode vir preenchido (veja [Descontos do agregador](#descontos-do-agregador)).
+- **Desconto do agregador:** não há desconto que baixe o preço: produtos **29.80** (= `totals[0].total`) + embalagem **0.99** + frete **8.90** = **39.69**; o cliente paga **38.69** (CREDIT) e o agregador cobre **1.00** (AGGREGATOR_DISCOUNT): 38.69 + 1.00 = **39.69** ✓. Neste exemplo `payments.discounts` vai vazio; pode vir preenchido (veja [Descontos do agregador](#descontos-do-agregador)).
 
 <ResponseExample>
 ```json 200

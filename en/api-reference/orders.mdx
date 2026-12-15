@@ -369,7 +369,7 @@ authMethod: "bearer"
       <Expandable title="paymentMethods[n]">
         <ParamField body="processor" type="string">Payment processor name (e.g. `Kushki`, `Efectivo`).</ParamField>
         <ParamField body="currencyCode" type="string">Currency code.</ParamField>
-        <ParamField body="paymentMethodCode" type="string">Payment method code. Use `AGGREGATOR_DISCOUNT` when the aggregator platform covers a promotional discount and reimburses the store — this is always paired with `transactionType: "BENEFIT"`. See [Aggregator discounts](#aggregator-discounts).</ParamField>
+        <ParamField body="paymentMethodCode" type="string">Payment method code. Use `AGGREGATOR_DISCOUNT` for the share of the order the aggregator pays — this is always paired with `transactionType: "BENEFIT"`. See [Aggregator discounts](#aggregator-discounts).</ParamField>
         <ParamField body="transactionType" type="string">Transaction type. Common values: `ONLINE`, `CREDIT`, `CASH`. Use `BENEFIT` when `paymentMethodCode` is `AGGREGATOR_DISCOUNT`.</ParamField>
         <ParamField body="transactionId" type="string">Transaction identifier.</ParamField>
         <ParamField body="transactionStatus" type="string">Transaction status (e.g. `APPROVED`).</ParamField>
@@ -641,14 +641,19 @@ The full discount breakdown for this example (all 7 modifiers):
 
 ## Aggregator discounts
 
-When an aggregator platform applies a discount, it declares its share as an additional entry in `payments.paymentMethods[]`. `payments.discounts[]` may come filled or empty: Fire does not subtract it.
+An aggregator order has two different things that must not be mixed:
 
-Model it instead as an extra entry in `payments.paymentMethods[]`:
+| | What it is | Where it goes | Effect on `payments.totals[0].total` |
+|---|---|---|---|
+| **Discount that lowers the price** | The product or the order costs less | `discountsValue` on the lines or on `payments.totals[0]`; it can be described in `payments.discounts[]` | Lowers it: the total arrives already discounted |
+| **Share the aggregator pays** | The customer pays less because the aggregator covers part of it | A payment in `payments.paymentMethods[]` with `paymentMethodCode: "AGGREGATOR_DISCOUNT"` | None: it is one more payment, like the customer's card |
 
-| Who pays | What | How to model |
-|---|---|---|
-| Customer | Products + shipping + extra charges − aggregator discount | `paymentMethods[n]` with the real payment code (`CREDIT`, `CASH`, etc.) |
-| Aggregator | Discount amount (reimbursement to store) | `paymentMethods[n]` with `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
+Both can come in the same order, with different amounts. Fire does not subtract `payments.discounts[]` again and does not subtract the `AGGREGATOR_DISCOUNT` payment from the total.
+
+| Payer | How to model |
+|---|---|
+| Customer | `paymentMethods[n]` with the real payment code (`CREDIT`, `CASH`, etc.) |
+| Aggregator | `paymentMethods[n]` with `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
 
 ### Required fields on the `AGGREGATOR_DISCOUNT` entry
 
@@ -659,20 +664,23 @@ Model it instead as an extra entry in `payments.paymentMethods[]`:
 | `transactionType` | `"BENEFIT"` |
 | `transactionStatus` | `"APPROVED"` |
 | `card` | `null` |
-| `totalBill` | Discount amount |
+| `totalBill` | What the aggregator covers |
 
 ### Balance rule
 
-The sum of **all** `paymentMethods[].totalBill` entries — including the `AGGREGATOR_DISCOUNT` entry — must equal the amount charged for the products plus shipping and extra charges:
+The sum of **all** payments —the customer's and the `AGGREGATOR_DISCOUNT` entry— equals the amount charged for the products plus shipping and extra charges:
 
 ```
 SUM(paymentMethods[].totalBill)
   = payments.totals[0].total
-  + SUM(payments.extraCharges[].total)
   + SUM(payments.shippingCost[].total)
+  + SUM(payments.extraCharges[].total)
 ```
 
-`payments.discounts[]` may carry the order discount in addition to the `AGGREGATOR_DISCOUNT` entry, and their amounts may differ. Fire does not subtract that list again: `payments.totals[0].total` is already the amount charged for the products, after all discounts.
+- **With a discount that lowers the price:** products 113.20 with a 20.00 discount → `totals[0].total` **93.20**; extra charges 2.20. The customer pays 75.40 and the aggregator 20.00: 75.40 + 20.00 = **95.40** = 93.20 + 2.20.
+- **Without a discount that lowers the price:** `totals[0].total` 35.55 + shipping 8.99 + extra charges 0.99 = **45.53** = customer 35.53 + aggregator 10.00.
+
+If the sum does not match, Fire records it as an observation; it does not reject the order for this.
 
 ## Intermediary commission
 
@@ -1010,7 +1018,7 @@ What Fire does with each order:
 }
 ```
 
-```json Aggregator discount (iFood reimburses BRL 1.00)
+```json Aggregator discount (iFood covers BRL 1.00)
 {
   "orderId": "AGG-DISC-IFOOD-001",
   "source": "Aggregator",
@@ -1152,7 +1160,7 @@ Calculation notes:
 - **Simple delivery:** 8.99 + 1.73 = **10.72**.
 - **Line discount:** 10% off 15.00 → tax on 13.50 → product **15.12**; shipping 3.50 + 12% VAT = **3.92**; **15.12 + 3.92 = 19.04**.
 - **Multi-product + promo:** the **2.00** promo (without tax) goes on the burger line, in the recommended form: base 23.04 − 2.00 = 21.04, 12% VAT **2.52**, line **23.56**; + drink **5.00** = **28.56** charged for products (= `totals[0].total`); + shipping **3.50** = **32.06** paid.
-- **Aggregator discount:** products **29.80** + packaging **0.99** + shipping **8.90** = **39.69** gross; customer pays **38.69** (CREDIT) + aggregator reimburses **1.00** (AGGREGATOR_DISCOUNT) = **39.69** ✓. In this example `payments.discounts` is empty; it may come filled (see [Aggregator discounts](#aggregator-discounts)).
+- **Aggregator discount:** there is no discount that lowers the price: products **29.80** (= `totals[0].total`) + packaging **0.99** + shipping **8.90** = **39.69**; the customer pays **38.69** (CREDIT) and the aggregator covers **1.00** (AGGREGATOR_DISCOUNT): 38.69 + 1.00 = **39.69** ✓. In this example `payments.discounts` is empty; it may come filled (see [Aggregator discounts](#aggregator-discounts)).
 
 <ResponseExample>
 ```json 200
