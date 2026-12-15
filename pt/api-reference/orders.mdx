@@ -311,7 +311,7 @@ authMethod: "bearer"
   Detalhamento dos pagamentos.
   <Expandable title="payments">
     <ParamField body="totals" type="object[]">
-      Totais do pedido com detalhamento de impostos e descontos. Cada entrada é um objeto price com `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total` e opcionalmente `rewardId`.
+      O valor cobrado pelos produtos, após todos os descontos e sem frete nem cobranças extras. Ver [Frete e descontos](#frete-e-descontos). Cada entrada é um objeto price com `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total` e opcionalmente `rewardId`.
     </ParamField>
     <ParamField body="shippingCost" type="object[]">
       Linhas de frete. Cada entrada usa a **mesma faixa de preço** que `totals[]`—envie o valor já calculado (base, imposto e `total`). O Fire armazena como enviado. Consulte [Frete e descontos](#frete-e-descontos).
@@ -342,7 +342,7 @@ authMethod: "bearer"
       </Expandable>
     </ParamField>
     <ParamField body="discounts" type="object[]">
-      Linhas de desconto de promoções ou cupons que o **estabelecimento absorve** (o custo fica por conta do restaurante). Cada entrada usa os **mesmos campos de faixa de preço** que `totals[]` e `shippingCost[]`. **Deixe este array vazio para descontos do agregador** — esses são modelados como uma entrada em `paymentMethods[]`. Consulte [Descontos do agregador](#descontos-do-agregador).
+      Linhas de desconto de promoções ou cupons que o **estabelecimento absorve** (o custo fica por conta do restaurante). Cada entrada usa os **mesmos campos de faixa de preço** que `totals[]` e `shippingCost[]`. `discountsValue` é o valor descontado, sem imposto. O Fire não o subtrai de novo: o valor cobrado já está em `totals[]`. Os agregadores podem preenchê-lo e também declarar sua parte como uma entrada em `paymentMethods[]`. Consulte [Descontos do agregador](#descontos-do-agregador).
       <Expandable title="discounts[n]">
         <ParamField body="currencyCode" type="string">Código de moeda ISO 4217.</ParamField>
         <ParamField body="subtotalWithoutTaxes" type="string">Base tributável antes do desconto.</ParamField>
@@ -450,24 +450,79 @@ authMethod: "bearer"
 ## Valores e faixas de preço
 
 <Warning>
-  O Fire **não** escala nem recalcula preços. Envie valores na **unidade final da moeda** (por exemplo `"8.99"` para USD 8,99, não centavos). Seu POS ou agregador deve enviar montantes já calculados.
+  O Fire **não** escala nem recalcula preços. Envie os valores na **unidade final da moeda** (por exemplo `"8.99"` para USD 8.99, não centavos). Seu POS ou agregador deve enviar valores já calculados.
 </Warning>
 
-Linhas de produto, `payments.totals[]`, `payments.shippingCost[]` e `payments.discounts[]` usam as mesmas chaves de **faixa de preço**: `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total`.
+As linhas de produto, `payments.totals[]`, `payments.shippingCost[]` e `payments.discounts[]` usam as mesmas chaves de **faixa de preço**: `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total`.
 
-| Campo da faixa | Significado usual |
+| Campo da faixa | Significado (forma recomendada) |
 |---|---|
-| `subtotalWithoutTaxes` | Base tributável antes do desconto da linha |
-| `discountsValue` | Valor do desconto nesta linha |
-| `subtotalIncludeDiscounts` | Base após desconto, antes dos impostos |
-| `taxValue` | Imposto sobre a base com desconto |
-| `total` | Total da linha como enviado |
+| `subtotalWithoutTaxes` | Base tributável **antes** do desconto |
+| `discountsValue` | Valor do desconto, **sem imposto** |
+| `subtotalIncludeDiscounts` | Base após o desconto, antes dos impostos. Nas linhas o Fire não o lê: calcula a base com desconto como `subtotalWithoutTaxes − discountsValue` |
+| `taxValue` | Imposto sobre a base **após** o desconto |
+| `total` | Total **após** o desconto, com imposto |
+
+Em cada faixa: `subtotalWithoutTaxes − discountsValue + taxValue = total`.
 
 ## Frete e descontos
 
+<Info>
+  A v2 da injeção aceitará uma única forma de preço de linha: a recomendada. As outras duas formas descritas abaixo são aceitas na v1 por compatibilidade.
+</Info>
+
 ### Descontos por linha de produto
 
-Aplique descontos em `order.products[n].price.unitPrice` e `totalPrice` (mesmos números quando `quantity` é 1). Exemplo: **10% de desconto** em base **15.00** com **IVA 12%** → `discountsValue` **1.50**, `subtotalIncludeDiscounts` **13.50**, `taxValue` **1.62**, `total` da linha **15.12**.
+Aplique o desconto em `order.products[n].price.unitPrice` e `totalPrice` (mesmos valores quando `quantity` é 1), e também nos modificadores que o tiverem. Exemplo: produto com base **100.00**, desconto **30.00** e IVA **19%**:
+
+| Campo | Valor |
+|---|---|
+| `subtotalWithoutTaxes` | `100.00` |
+| `discountsValue` | `30.00` |
+| `subtotalIncludeDiscounts` | `70.00` |
+| `taxValue` | `13.30` (19% de 70.00) |
+| `total` | `83.30` |
+
+Outro exemplo: **10% de desconto** em base **15.00** com **IVA 12%** → `discountsValue` **1.50**, `subtotalIncludeDiscounts` **13.50**, `taxValue` **1.62**, `total` da linha **15.12**.
+
+#### Formas aceitas por compatibilidade (v1)
+
+A mesma venda pode chegar em três formas. O Fire grava as três do mesmo jeito: base antes do desconto, desconto e total cobrado.
+
+| Forma | `subtotalWithoutTaxes` | `discountsValue` | `taxValue` | `total` da linha |
+|---|---|---|---|---|
+| **Recomendada** | `100.00` | `30.00` | `13.30` | `83.30` |
+| Já com desconto | `70.00` | `30.00` | `13.30` | `83.30` |
+| Sem desconto aplicado | `100.00` | `30.00` | `13.30` | `113.30` |
+
+Nas três, `payments.totals[0].total` é `83.30`: o valor cobrado.
+
+Como o Fire reconhece a forma:
+
+1. **Linha por linha:** se `subtotalWithoutTaxes + taxValue − total` é igual a `discountsValue` (ao centavo), a linha está na forma recomendada.
+2. **Se não:** soma o `total` das linhas (incluindo os modificadores) e compara com `payments.totals[0].total`. Se coincidem, as linhas vêm **já com desconto**. Se a soma é o total mais os descontos, vêm **sem desconto aplicado**.
+3. **Imposto calculado antes do desconto:** se, na forma sem desconto aplicado, o imposto da linha foi calculado sobre a base cheia (`taxValue` `19.00`, `total` `119.00`), o Fire reduz esse imposto na mesma proporção da base.
+4. **Se nenhuma conta fecha**, o Fire trata as linhas como sem desconto aplicado.
+
+<Warning>
+  O reconhecimento depende de `payments.totals[0].total`: tem que ser **o valor cobrado pelos produtos**, sem frete nem cobranças extras.
+</Warning>
+
+### Desconto de todo o pedido
+
+Para um desconto que não pertence a um produto (um cupom do pedido, um desconto bancário):
+
+- Os produtos vão com **preço cheio**, com `discountsValue` em `0`.
+- `payments.totals[0]` leva o desconto e o valor cobrado: `subtotalWithoutTaxes` `100.00`, `discountsValue` `30.00` (sem imposto), `taxValue` `13.30` e `total` `83.30`.
+- `payments.discounts[]` leva uma linha que o descreve, com o valor em `discountsValue`.
+
+O Fire verifica que **soma das bases das linhas − (`total` − `taxValue`) = `discountsValue`**. Se fecha, grava como desconto do pedido. Se não fecha, grava o total como chegou.
+
+Se você combinar descontos de produto com um do pedido, envie em `payments.totals[0].discountsValue` a **soma de todos**.
+
+<Note>
+  Em `BRL` o Fire grava `payments.totals[]` como chega, sem recalcular: envie já fechado (`subtotalWithoutTaxes − discountsValue + taxValue = total`).
+</Note>
 
 ### `payments.shippingCost[]`
 
@@ -475,11 +530,11 @@ Taxas de entrega como uma ou mais linhas na faixa de preço. Nos exemplos, o imp
 
 ### `payments.discounts[]`
 
-Descontos em nível de pedido (promos, cupons) como linhas na faixa de preço. Use quando o desconto **não** estiver totalmente refletido no `discountsValue` de cada produto e o custo é **absorvido pelo estabelecimento**. Descontos de produto e `payments.discounts[]` podem ser combinados; concilie com `paymentMethods[].totalBill`.
+Linhas que descrevem descontos do pedido (promos, cupons). O valor vai em `discountsValue`, sem imposto: o Fire não lê outros nomes de campo para o valor. O dinheiro do desconto o Fire toma de `payments.totals[]`; esta lista o descreve e não é subtraída de novo. Consulte [Desconto de todo o pedido](#desconto-de-todo-o-pedido).
 
 ### `payments.totals[]`
 
-Resumo da parte de **produtos** do pedido. Ao conciliar: **produtos (totals) + frete − descontos do pedido ≈ valor pago**.
+O valor cobrado pelos **produtos**, após todos os descontos e **sem** frete nem cobranças extras. Ao conciliar: **`totals[0].total` + frete + cobranças extras = valor pago** (`paymentMethods[].totalBill`).
 
 <Note>
   O Fire não rejeita a requisição se `paymentMethods[].totalBill` divergir levemente da soma das faixas — mesmo assim envie valores consistentes do seu sistema de origem.
@@ -614,7 +669,7 @@ SUM(paymentMethods[].totalBill)
   + SUM(payments.shippingCost[].total)
 ```
 
-`payments.discounts[]` fica **vazio**.
+`payments.discounts[]` pode vir com o desconto do pedido além da entrada `AGGREGATOR_DISCOUNT`, e os valores podem não coincidir. O Fire não subtrai essa lista de novo: `payments.totals[0].total` já é o valor cobrado pelos produtos, após todos os descontos.
 
 ## Comissão do intermediador
 

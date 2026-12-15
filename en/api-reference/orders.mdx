@@ -311,7 +311,7 @@ authMethod: "bearer"
   Payment breakdown.
   <Expandable title="payments">
     <ParamField body="totals" type="object[]">
-      Order totals with tax and discount breakdown. Each entry is a price object with `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total`, and optionally `rewardId`.
+      The amount charged for the products, after all discounts and without shipping or extra charges. See [Shipping and discounts](#shipping-and-discounts). Each entry is a price object with `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total`, and optionally `rewardId`.
     </ParamField>
     <ParamField body="shippingCost" type="object[]">
       Shipping fee lines. Each entry uses the **same price-band shape** as `totals[]`—send the fee already calculated (base, tax, and `total`). Fire stores the values as sent and exposes them as a shipping line downstream. See [Shipping and discounts](#shipping-and-discounts).
@@ -342,7 +342,7 @@ authMethod: "bearer"
       </Expandable>
     </ParamField>
     <ParamField body="discounts" type="object[]">
-      Order-level discount rows for promos or coupons applied **against the store's revenue** (the store absorbs the cost). Each entry uses the **same price-band fields** as `totals[]` and `shippingCost[]`. `discountsValue` is the amount deducted. **Leave this empty for aggregator platform discounts** — those are modeled as a `paymentMethods[]` entry instead. See [Aggregator discounts](#aggregator-discounts).
+      Order-level discount rows for promos or coupons applied **against the store's revenue** (the store absorbs the cost). Each entry uses the **same price-band fields** as `totals[]` and `shippingCost[]`. `discountsValue` is the amount deducted, without tax. Fire does not subtract it again: the amount charged is already in `totals[]`. Aggregators may fill it and also declare their share as a `paymentMethods[]` entry. See [Aggregator discounts](#aggregator-discounts).
       <Expandable title="discounts[n]">
         <ParamField body="currencyCode" type="string">ISO 4217 currency code.</ParamField>
         <ParamField body="subtotalWithoutTaxes" type="string">Taxable base before discount.</ParamField>
@@ -455,31 +455,86 @@ authMethod: "bearer"
 
 Product lines, `payments.totals[]`, `payments.shippingCost[]`, and `payments.discounts[]` all use the same **price band** keys: `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total`.
 
-| Band field | Typical meaning |
+| Band field | Meaning (recommended form) |
 |---|---|
-| `subtotalWithoutTaxes` | Taxable base before the line discount |
-| `discountsValue` | Discount amount on this line |
-| `subtotalIncludeDiscounts` | Base after discount, before tax |
-| `taxValue` | Tax on the discounted base |
-| `total` | Line total stored as sent |
+| `subtotalWithoutTaxes` | Taxable base **before** the discount |
+| `discountsValue` | Discount amount, **without tax** |
+| `subtotalIncludeDiscounts` | Base after the discount, before tax. Fire does not read it on lines: it computes the discounted base as `subtotalWithoutTaxes − discountsValue` |
+| `taxValue` | Tax on the base **after** the discount |
+| `total` | Total **after** the discount, with tax |
+
+In every band: `subtotalWithoutTaxes − discountsValue + taxValue = total`.
 
 ## Shipping and discounts
 
+<Info>
+  Order injection v2 will accept a single line price form: the recommended one. The other two forms described below are accepted in v1 for compatibility.
+</Info>
+
 ### Product-line discounts
 
-Apply discounts on `order.products[n].price.unitPrice` and `totalPrice` (same numbers when `quantity` is 1). Example: **10% off** a **15.00** base with **12% VAT** → `discountsValue` **1.50**, `subtotalIncludeDiscounts` **13.50**, `taxValue` **1.62**, line `total` **15.12**.
+Apply the discount on `order.products[n].price.unitPrice` and `totalPrice` (same numbers when `quantity` is 1), and on any modifier that carries one. Example: product with a **100.00** base, **30.00** discount, and **19% VAT**:
+
+| Field | Value |
+|---|---|
+| `subtotalWithoutTaxes` | `100.00` |
+| `discountsValue` | `30.00` |
+| `subtotalIncludeDiscounts` | `70.00` |
+| `taxValue` | `13.30` (19% of 70.00) |
+| `total` | `83.30` |
+
+Another example: **10% off** a **15.00** base with **12% VAT** → `discountsValue` **1.50**, `subtotalIncludeDiscounts` **13.50**, `taxValue` **1.62**, line `total` **15.12**.
+
+#### Forms accepted for compatibility (v1)
+
+The same sale can arrive in three forms. Fire stores all three the same way: base before the discount, discount, and amount charged.
+
+| Form | `subtotalWithoutTaxes` | `discountsValue` | `taxValue` | Line `total` |
+|---|---|---|---|---|
+| **Recommended** | `100.00` | `30.00` | `13.30` | `83.30` |
+| Already discounted | `70.00` | `30.00` | `13.30` | `83.30` |
+| Not discounted | `100.00` | `30.00` | `13.30` | `113.30` |
+
+In all three, `payments.totals[0].total` is `83.30`: the amount charged.
+
+How Fire recognizes the form:
+
+1. **Line by line:** if `subtotalWithoutTaxes + taxValue − total` equals `discountsValue` (to the cent), the line is in the recommended form.
+2. **Otherwise:** it adds up the line `total`s (modifiers included) and compares the sum with `payments.totals[0].total`. If they match, the lines are **already discounted**. If the sum is the total plus the discounts, they are **not discounted**.
+3. **Tax calculated before the discount:** if, in the not-discounted form, the line tax was calculated on the full base (`taxValue` `19.00`, `total` `119.00`), Fire lowers that tax in the same proportion as the base.
+4. **If no check matches**, Fire treats the lines as not discounted.
+
+<Warning>
+  Recognition depends on `payments.totals[0].total`: it must be **the amount charged for the products**, without shipping or extra charges.
+</Warning>
+
+### Order-wide discount
+
+For a discount that does not belong to one product (an order coupon, a bank discount):
+
+- Products go at **full price**, with `discountsValue` at `0`.
+- `payments.totals[0]` carries the discount and the amount charged: `subtotalWithoutTaxes` `100.00`, `discountsValue` `30.00` (without tax), `taxValue` `13.30`, and `total` `83.30`.
+- `payments.discounts[]` carries a row that describes it, with the amount in `discountsValue`.
+
+Fire checks that **sum of line bases − (`total` − `taxValue`) = `discountsValue`**. If it matches, Fire stores it as an order discount. If not, Fire stores the total as received.
+
+If you combine product discounts with an order discount, send the **sum of all of them** in `payments.totals[0].discountsValue`.
+
+<Note>
+  In `BRL` Fire stores `payments.totals[]` as received, without recalculating it: send it already balanced (`subtotalWithoutTaxes − discountsValue + taxValue = total`).
+</Note>
 
 ### `payments.shippingCost[]`
 
-Delivery or shipping fees as one or more price-band rows. In the examples below, shipping tax is calculated on the shipping base the same way as on products.
+Delivery or shipping fees as one or more price-band rows. In the examples, shipping tax is calculated on the shipping base the same way as on products.
 
 ### `payments.discounts[]`
 
-Order-level discounts (promos, coupons) as price-band rows. Use this when the discount is **not** already fully reflected in each product's `discountsValue` and the cost is **absorbed by the store**. Product discounts and `payments.discounts[]` can be combined; reconcile against `paymentMethods[].totalBill`.
+Rows that describe order discounts (promos, coupons). The amount goes in `discountsValue`, without tax: Fire reads no other field name for the amount. Fire takes the discount money from `payments.totals[]`; this list describes it and is not subtracted again. See [Order-wide discount](#order-wide-discount).
 
 ### `payments.totals[]`
 
-Roll-up of the **product** portion of the order. When reconciling: **products (totals) + shipping − order discounts ≈ amount paid**.
+The amount charged for the **products**, after all discounts and **without** shipping or extra charges. When reconciling: **`totals[0].total` + shipping + extra charges = amount paid** (`paymentMethods[].totalBill`).
 
 <Note>
   Fire does not reject the request if `paymentMethods[].totalBill` differs slightly from the sum of bands—still send consistent values from your source system.
@@ -614,7 +669,7 @@ SUM(paymentMethods[].totalBill)
   + SUM(payments.shippingCost[].total)
 ```
 
-`payments.discounts[]` stays **empty**.
+`payments.discounts[]` may carry the order discount in addition to the `AGGREGATOR_DISCOUNT` entry, and their amounts may differ. Fire does not subtract that list again: `payments.totals[0].total` is already the amount charged for the products, after all discounts.
 
 ## Intermediary commission
 
