@@ -311,7 +311,7 @@ authMethod: "bearer"
   Desglose de pagos.
   <Expandable title="payments">
     <ParamField body="totals" type="object[]">
-      Totales de la orden con desglose de impuestos y descuentos. Cada entrada es un objeto price con `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total` y opcionalmente `rewardId`.
+      Lo cobrado por los productos, después de todos los descuentos y sin envío ni cargos extra. Ver [Envío y descuentos](#envío-y-descuentos). El pago `AGGREGATOR_DISCOUNT` no es un descuento del total: ver [Descuentos del agregador](#descuentos-del-agregador). Cada entrada es un objeto price con `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total` y opcionalmente `rewardId`.
     </ParamField>
     <ParamField body="shippingCost" type="object[]">
       Líneas de costo de envío. Cada entrada usa la **misma forma de tramo de precio** que `totals[]`—envía el costo ya calculado (base, impuesto y `total`). Fire almacena los valores tal cual. Consulta [Envío y descuentos](#envío-y-descuentos).
@@ -342,7 +342,7 @@ authMethod: "bearer"
       </Expandable>
     </ParamField>
     <ParamField body="discounts" type="object[]">
-      Filas de descuento a nivel de orden para promos o cupones que **absorbe el local** (el costo corre por cuenta del restaurante). Cada entrada usa los **mismos campos de tramo** que `totals[]` y `shippingCost[]`. `discountsValue` es el importe descontado. **Deja este array vacío para descuentos del agregador** — esos se modelan como una entrada en `paymentMethods[]`. Consulta [Descuentos del agregador](#descuentos-del-agregador).
+      Filas que describen los descuentos a nivel de orden (promos, cupones). Cada entrada usa los **mismos campos de tramo** que `totals[]` y `shippingCost[]`. `discountsValue` es el importe descontado, sin impuesto. Fire no lo vuelve a restar: lo cobrado ya está en `totals[]`. Los agregadores pueden llenarlo y además declarar su parte como una entrada en `paymentMethods[]`. Consulta [Descuentos del agregador](#descuentos-del-agregador).
       <Expandable title="discounts[n]">
         <ParamField body="currencyCode" type="string">Código de moneda ISO 4217.</ParamField>
         <ParamField body="subtotalWithoutTaxes" type="string">Base imponible antes del descuento.</ParamField>
@@ -369,7 +369,7 @@ authMethod: "bearer"
       <Expandable title="paymentMethods[n]">
         <ParamField body="processor" type="string">Nombre del procesador de pagos (p. ej. `Kushki`, `Efectivo`).</ParamField>
         <ParamField body="currencyCode" type="string">Código de moneda.</ParamField>
-        <ParamField body="paymentMethodCode" type="string">Código del método de pago. Usa `AGGREGATOR_DISCOUNT` cuando el agregador cubre un descuento promocional y reembolsa al local — siempre va acompañado de `transactionType: "BENEFIT"`. Consulta [Descuentos del agregador](#descuentos-del-agregador).</ParamField>
+        <ParamField body="paymentMethodCode" type="string">Código del método de pago. Usa `AGGREGATOR_DISCOUNT` para la parte de la orden que paga el agregador — siempre va acompañado de `transactionType: "BENEFIT"`. Consulta [Descuentos del agregador](#descuentos-del-agregador).</ParamField>
         <ParamField body="transactionType" type="string">Tipo de transacción. Valores habituales: `ONLINE`, `CREDIT`, `CASH`. Usa `BENEFIT` cuando `paymentMethodCode` es `AGGREGATOR_DISCOUNT`.</ParamField>
         <ParamField body="transactionId" type="string">Identificador de la transacción.</ParamField>
         <ParamField body="transactionStatus" type="string">Estado de la transacción (p. ej. `APPROVED`).</ParamField>
@@ -450,24 +450,83 @@ authMethod: "bearer"
 ## Montos y tramos de precio
 
 <Warning>
-  Fire **no** escala ni recalcula precios. Envía los montos en la **unidad final de la moneda** (por ejemplo `"8.99"` para USD 8.99, no centavos). Tu POS o agregador debe enviar valores ya calculados.
+  Envía los montos en la **unidad final de la moneda** (por ejemplo `"8.99"` para USD 8.99, no centavos), ya calculados por tu POS o agregador: Fire no los escala. Sí recalcula el impuesto en las líneas de producto y modificadores: si una línea de producto o un modificador trae `taxesPercentage` y no trae `taxes[]`, Fire calcula el impuesto como base rebajada × tasa y el total como base + impuesto, sin el redondeo a dos decimales (un modificador sin impuesto propio hereda la tasa del producto). Por eso un impuesto mal calculado en el origen no viaja tal cual.
 </Warning>
 
 Las líneas de producto, `payments.totals[]`, `payments.shippingCost[]` y `payments.discounts[]` usan las mismas claves de **tramo de precio**: `currencyCode`, `subtotalWithoutTaxes`, `discountPercentage`, `discountsValue`, `subtotalIncludeDiscounts`, `taxesPercentage`, `taxValue`, `total`.
 
-| Campo del tramo | Significado habitual |
+| Campo del tramo | Significado (forma recomendada) |
 |---|---|
-| `subtotalWithoutTaxes` | Base imponible antes del descuento de la línea |
-| `discountsValue` | Importe del descuento en esta línea |
-| `subtotalIncludeDiscounts` | Base tras el descuento, antes de impuestos |
-| `taxValue` | Impuesto sobre la base con descuento |
-| `total` | Total de la línea tal como se almacena |
+| `subtotalWithoutTaxes` | Base imponible **antes** del descuento |
+| `discountsValue` | Importe del descuento, **sin impuesto** |
+| `subtotalIncludeDiscounts` | Base tras el descuento, antes de impuestos. En las líneas Fire no lo lee: calcula la base rebajada como `subtotalWithoutTaxes − discountsValue` |
+| `taxValue` | Impuesto sobre la base **después** del descuento |
+| `total` | Total **después** del descuento, con impuesto |
+
+En las líneas y en `payments.totals[]`: `subtotalWithoutTaxes − discountsValue + taxValue = total`.
 
 ## Envío y descuentos
 
+<Info>
+  La v2 de la inyección aceptará una sola forma de precio de línea: la recomendada. Las otras dos formas que se describen abajo se aceptan en v1 por compatibilidad.
+</Info>
+
 ### Descuentos por producto
 
-Aplica descuentos en `order.products[n].price.unitPrice` y `totalPrice` (mismos valores cuando `quantity` es 1). Ejemplo: **10% de descuento** sobre base **15.00** con **IVA 12%** → `discountsValue` **1.50**, `subtotalIncludeDiscounts` **13.50**, `taxValue` **1.62**, `total` de línea **15.12**.
+Aplica el descuento en `order.products[n].price.unitPrice` y `totalPrice` (mismos valores cuando `quantity` es 1), también en los modificadores que lo lleven. Ejemplo: producto de base **100.00**, descuento **30.00** e IVA **19 %**:
+
+| Campo | Valor |
+|---|---|
+| `subtotalWithoutTaxes` | `100.00` |
+| `discountsValue` | `30.00` |
+| `subtotalIncludeDiscounts` | `70.00` |
+| `taxValue` | `13.30` (19 % de 70.00) |
+| `total` | `83.30` |
+
+Otro ejemplo: **10 % de descuento** sobre base **15.00** con **IVA 12 %** → `discountsValue` **1.50**, `subtotalIncludeDiscounts` **13.50**, `taxValue` **1.62**, `total` de línea **15.12**.
+
+#### Formas aceptadas por compatibilidad (v1)
+
+La misma venta puede llegar en tres formas. Fire guarda las líneas de las tres igual: base antes del descuento, descuento y total cobrado. Una diferencia: con la forma recomendada o la ya rebajada, Fire descarta las filas de `payments.discounts[]` (el descuento ya está en las líneas); con la forma sin rebajar las conserva.
+
+| Forma | `subtotalWithoutTaxes` | `discountsValue` | `taxValue` | `total` de la línea |
+|---|---|---|---|---|
+| **Recomendada** | `100.00` | `30.00` | `13.30` | `83.30` |
+| Ya rebajada | `70.00` | `30.00` | `13.30` | `83.30` |
+| Sin rebajar | `100.00` | `30.00` | `13.30` | `113.30` |
+
+En las tres, `payments.totals[0].total` es `83.30`: lo cobrado.
+
+Cómo reconoce Fire la forma:
+
+1. **Línea por línea:** si `subtotalWithoutTaxes + taxValue − total` es igual a `discountsValue` (al centavo), la línea está en la forma recomendada.
+2. **Si no:** suma el `total` de las líneas (incluidos los modificadores) y lo compara con `payments.totals[0].total`. Si coinciden, las líneas vienen **ya rebajadas**. Si la suma es el total más los descuentos, vienen **sin rebajar**.
+3. **Impuesto calculado antes del descuento:** si en la forma sin rebajar el impuesto de la línea se calculó sobre la base completa (`taxValue` `19.00`, `total` `119.00`), Fire baja ese impuesto en la misma proporción que la base.
+4. **Si ninguna cuenta cuadra**, Fire trata las líneas como sin rebajar.
+
+<Warning>
+  El reconocimiento depende de `payments.totals[0].total`: tiene que ser **lo cobrado por los productos**, sin envío ni cargos extra.
+</Warning>
+
+### Descuento de toda la orden
+
+Para un descuento que no corresponde a un producto (un cupón de la orden, un descuento bancario):
+
+- Los productos van a **precio completo**, con `discountsValue` en `0`.
+- `payments.totals[0]` lleva el descuento y lo cobrado: `subtotalWithoutTaxes` `100.00`, `discountsValue` `30.00` (sin impuesto), `taxValue` `13.30` y `total` `83.30`.
+- `payments.discounts[]` lleva una fila que lo describe, con el importe en `discountsValue`.
+
+Fire comprueba que **suma de las bases de las líneas − (`total` − `taxValue`) = `discountsValue`**. Si cuadra, lo guarda como descuento de la orden. Si no cuadra, guarda el total tal como llega.
+
+<Warning>
+  Un descuento **solo de orden** con líneas que traen impuesto no cuadra con la regla de balance de la orden: esa regla resta el descuento (sin impuesto) a la suma de las líneas (con impuesto), y le falta restar el impuesto del descuento. Con base 100, descuento 30 e IVA 19 %: 119 − 30 = 89, pero se cobró 83.30. Por eso, si las líneas llevan impuesto, **reparte el descuento en las líneas** en la forma recomendada. El descuento solo de orden cuadra cuando las líneas no llevan impuesto.
+</Warning>
+
+Si combinas descuentos de producto con uno de la orden, envía en `payments.totals[0].discountsValue` la **suma de todos**. Al combinar, envía las líneas en la forma recomendada: con líneas ya rebajadas Fire no puede reconocer la forma. Y si las líneas llevan impuesto, el cupón de orden choca con la misma regla de balance del aviso anterior: repártelo también en las líneas.
+
+<Note>
+  En `BRL` Fire guarda `payments.totals[]` tal como llega, sin recalcularlo: envíalo ya cuadrado (`subtotalWithoutTaxes − discountsValue + taxValue = total`).
+</Note>
 
 ### `payments.shippingCost[]`
 
@@ -475,11 +534,11 @@ Costos de envío como una o más filas con tramo de precio. En los ejemplos, el 
 
 ### `payments.discounts[]`
 
-Descuentos a nivel de orden (promos, cupones) como filas de tramo de precio. Úsalo cuando el descuento **no** esté ya reflejado en el `discountsValue` de cada producto y el costo lo **asume el local**. Puedes combinar descuentos de producto y `payments.discounts[]`; concilia con `paymentMethods[].totalBill`.
+Filas que describen descuentos de la orden (promos, cupones). El importe va en `discountsValue`, sin impuesto: Fire no lee otros nombres de campo para el importe. El dinero del descuento Fire lo toma de `payments.totals[]`; esta lista lo describe y no se vuelve a restar. Consulta [Descuento de toda la orden](#descuento-de-toda-la-orden).
 
 ### `payments.totals[]`
 
-Resumen de la parte de **productos** de la orden. Al conciliar: **productos (totals) + envío − descuentos de orden ≈ monto pagado**.
+Lo cobrado por los **productos**, después de todos los descuentos y **sin** envío ni cargos extra. El pago `AGGREGATOR_DISCOUNT` no cuenta como descuento: es un pago y no baja este total (ver [Descuentos del agregador](#descuentos-del-agregador)). Al conciliar: **`totals[0].total` + envío + cargos extra = monto pagado** (`paymentMethods[].totalBill`).
 
 <Note>
   Fire no rechaza la petición si `paymentMethods[].totalBill` difiere levemente de la suma de tramos; aun así envía valores coherentes desde tu sistema origen.
@@ -582,15 +641,19 @@ Desglose completo para este ejemplo (los 7 modificadores):
 
 ## Descuentos del agregador
 
-Cuando la plataforma del agregador (iFood, Rappi, UberEats, etc.) aplica un descuento promocional al cliente, el **agregador reembolsa al local** ese monto — el local siempre recibe el precio completo. Por eso el descuento no resta de los ingresos del local y **no debe aparecer en `payments.discounts[]`**.
+En una orden de agregador hay dos cosas distintas que no se mezclan:
 
-Modélalo como una entrada adicional en `payments.paymentMethods[]`:
+| | Qué es | Dónde va | Efecto en `payments.totals[0].total` |
+|---|---|---|---|
+| **Descuento que baja el precio** | El producto o la orden cuestan menos | `discountsValue` de las líneas o de `payments.totals[0]`; se puede describir en `payments.discounts[]` | Lo baja: el total ya llega rebajado |
+| **Parte que paga el agregador** | El cliente paga menos porque el agregador cubre una parte | Un pago en `payments.paymentMethods[]` con `paymentMethodCode: "AGGREGATOR_DISCOUNT"` | Ninguno: es un pago más, como la tarjeta del cliente |
 
-| Quién paga | Qué | Cómo modelarlo |
-|---|---|---|
-| Cliente | Productos + envío + cargos extra − descuento del agregador | `paymentMethods[n]` con el código de pago real (`CREDIT`, `CASH`, etc.) |
-| Agregador | Monto del descuento (reembolso al local) | `paymentMethods[n]` con `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
-| **Local recibe** | **Productos + envío + cargos extra completos** | — |
+Pueden venir los dos en la misma orden, con montos distintos. Fire no vuelve a restar `payments.discounts[]` ni resta el pago `AGGREGATOR_DISCOUNT` del total.
+
+| Pagador | Cómo modelarlo |
+|---|---|
+| Cliente | `paymentMethods[n]` con el código de pago real (`CREDIT`, `CASH`, etc.) |
+| Agregador | `paymentMethods[n]` con `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
 
 ### Campos requeridos en la entrada `AGGREGATOR_DISCOUNT`
 
@@ -601,20 +664,23 @@ Modélalo como una entrada adicional en `payments.paymentMethods[]`:
 | `transactionType` | `"BENEFIT"` |
 | `transactionStatus` | `"APPROVED"` |
 | `card` | `null` |
-| `totalBill` | Monto del descuento |
+| `totalBill` | Lo que cubre el agregador |
 
 ### Regla de balance
 
-La suma de **todos** los `paymentMethods[].totalBill` — incluida la entrada `AGGREGATOR_DISCOUNT` — debe ser igual al total bruto de la orden:
+La suma de **todos** los pagos —los del cliente y la entrada `AGGREGATOR_DISCOUNT`— es igual a lo cobrado por los productos más envío y cargos extra:
 
 ```
 SUM(paymentMethods[].totalBill)
-  = SUM(order.products[].price.totalPrice.total)
-  + SUM(payments.extraCharges[].total)
+  = payments.totals[0].total
   + SUM(payments.shippingCost[].total)
+  + SUM(payments.extraCharges[].total)
 ```
 
-`payments.discounts[]` queda **vacío**.
+- **Con un descuento que baja el precio:** productos 113.20 con un descuento de 20.00 → `totals[0].total` **93.20**; cargos extra 2.20. El cliente paga 75.40 y el agregador 20.00: 75.40 + 20.00 = **95.40** = 93.20 + 2.20.
+- **Sin descuento que baje el precio:** `totals[0].total` 35.55 + envío 8.99 + cargos extra 0.99 = **45.53** = cliente 35.53 + agregador 10.00.
+
+Si la suma no cuadra, Fire lo registra como observación; no rechaza la orden por esto.
 
 ## Comisión del intermediador
 
@@ -663,22 +729,22 @@ Qué hace Fire con cada pedido:
         "price": {
           "unitPrice": {
             "currencyCode": "USD",
-            "subtotalWithoutTaxes": "7.7826",
+            "subtotalWithoutTaxes": "7.8174",
             "discountPercentage": "0.0000",
             "discountsValue": "0.0000",
-            "subtotalIncludeDiscounts": "7.7826",
+            "subtotalIncludeDiscounts": "7.8174",
             "taxesPercentage": "15.0000",
-            "taxValue": "1.1739",
+            "taxValue": "1.1726",
             "total": "8.9900"
           },
           "totalPrice": {
             "currencyCode": "USD",
-            "subtotalWithoutTaxes": "7.7826",
+            "subtotalWithoutTaxes": "7.8174",
             "discountPercentage": "0.0000",
             "discountsValue": "0.0000",
-            "subtotalIncludeDiscounts": "7.7826",
+            "subtotalIncludeDiscounts": "7.8174",
             "taxesPercentage": "15.0000",
-            "taxValue": "1.1739",
+            "taxValue": "1.1726",
             "total": "8.9900"
           }
         },
@@ -700,12 +766,12 @@ Qué hace Fire con cada pedido:
     "totals": [
       {
         "currencyCode": "USD",
-        "subtotalWithoutTaxes": "7.7826",
+        "subtotalWithoutTaxes": "7.8174",
         "discountPercentage": "0.0000",
         "discountsValue": "0.0000",
-        "subtotalIncludeDiscounts": "7.7826",
+        "subtotalIncludeDiscounts": "7.8174",
         "taxesPercentage": "15.0000",
-        "taxValue": "1.1739",
+        "taxValue": "1.1726",
         "total": "8.9900"
       }
     ],
@@ -839,7 +905,7 @@ Qué hace Fire con cada pedido:
 }
 ```
 
-```json Varios productos, envío y descuento de orden
+```json Varios productos, envío y promo repartida en las líneas
 {
   "orderId": "AGG-PROMO-001",
   "source": "Aggregator",
@@ -859,22 +925,22 @@ Qué hace Fire con cada pedido:
           "unitPrice": {
             "currencyCode": "BRL",
             "subtotalWithoutTaxes": "11.52",
-            "discountPercentage": "0.0000",
-            "discountsValue": "0.0000",
-            "subtotalIncludeDiscounts": "11.52",
+            "discountPercentage": "8.6806",
+            "discountsValue": "1.00",
+            "subtotalIncludeDiscounts": "10.52",
             "taxesPercentage": "12.0000",
-            "taxValue": "1.38",
-            "total": "12.90"
+            "taxValue": "1.26",
+            "total": "11.78"
           },
           "totalPrice": {
             "currencyCode": "BRL",
             "subtotalWithoutTaxes": "23.04",
-            "discountPercentage": "0.0000",
-            "discountsValue": "0.0000",
-            "subtotalIncludeDiscounts": "23.04",
+            "discountPercentage": "8.6806",
+            "discountsValue": "2.00",
+            "subtotalIncludeDiscounts": "21.04",
             "taxesPercentage": "12.0000",
-            "taxValue": "2.76",
-            "total": "25.80"
+            "taxValue": "2.52",
+            "total": "23.56"
           }
         },
         "additional_info": { "externalCode": "hamburguesa-clasica-ext-001" }
@@ -919,11 +985,11 @@ Qué hace Fire con cada pedido:
         "currencyCode": "BRL",
         "subtotalWithoutTaxes": "27.50",
         "discountPercentage": "0.0000",
-        "discountsValue": "0.0000",
-        "subtotalIncludeDiscounts": "27.50",
+        "discountsValue": "2.00",
+        "subtotalIncludeDiscounts": "25.50",
         "taxesPercentage": "12.0000",
-        "taxValue": "3.30",
-        "total": "30.80"
+        "taxValue": "3.06",
+        "total": "28.56"
       }
     ],
     "shippingCost": [
@@ -938,31 +1004,20 @@ Qué hace Fire con cada pedido:
         "total": "3.50"
       }
     ],
-    "discounts": [
-      {
-        "currencyCode": "BRL",
-        "subtotalWithoutTaxes": "34.30",
-        "discountPercentage": "0.0000",
-        "discountsValue": "2.00",
-        "subtotalIncludeDiscounts": "32.30",
-        "taxesPercentage": "0.0000",
-        "taxValue": "0.0000",
-        "total": "2.00"
-      }
-    ],
+    "discounts": [],
     "paymentMethods": [
       {
         "processor": "99",
         "currencyCode": "BRL",
         "transactionStatus": "APPROVED",
-        "totalBill": "32.30"
+        "totalBill": "32.06"
       }
     ]
   }
 }
 ```
 
-```json Descuento del agregador (iFood reembolsa BRL 1.00)
+```json Descuento del agregador (iFood cubre BRL 1.00)
 {
   "orderId": "AGG-DISC-IFOOD-001",
   "source": "Aggregator",
@@ -1096,15 +1151,15 @@ Qué hace Fire con cada pedido:
 |---|---:|---:|---:|---:|
 | Entrega simple | 8.99 | 1.73 | — | **10.72** |
 | Descuento en línea + envío | 15.12 | 3.92 | — | **19.04** |
-| Varios productos + promo | 30.80 | 3.50 | 2.00 | **32.30** |
+| Varios productos + promo | 28.56 | 3.50 | — (va en la línea) | **32.06** |
 | Descuento del agregador | 29.80 | 8.90 | — | **39.69** (CREDIT 38.69 + AGGREGATOR_DISCOUNT 1.00) |
 
 Notas de cálculo:
 
 - **Entrega simple:** 8.99 + 1.73 = **10.72**.
 - **Descuento en línea:** 10% sobre 15.00 → IVA sobre 13.50 → producto **15.12**; envío 3.50 + IVA 12% = **3.92**; **15.12 + 3.92 = 19.04**.
-- **Varios productos + promo:** hamburguesas **25.80** + bebida **5.00** = **30.80**; + envío **3.50** = 34.30; − promo **2.00** = **32.30** pagado.
-- **Descuento del agregador:** productos **29.80** + embalaje **0.99** + envío **8.90** = **39.69** bruto; el cliente paga **38.69** (CREDIT) + el agregador reembolsa **1.00** (AGGREGATOR_DISCOUNT) = **39.69** ✓. `payments.discounts` queda vacío.
+- **Varios productos + promo:** la promo de **2.00** (sin impuesto) va en la línea de hamburguesas, en la forma recomendada: base 23.04 − 2.00 = 21.04, IVA 12 % **2.52**, línea **23.56**; + bebida **5.00** = **28.56** cobrado por productos (= `totals[0].total`); + envío **3.50** = **32.06** pagado.
+- **Descuento del agregador:** no hay descuento que baje el precio: productos **29.80** (= `totals[0].total`) + embalaje **0.99** + envío **8.90** = **39.69**; el cliente paga **38.69** (CREDIT) y el agregador cubre **1.00** (AGGREGATOR_DISCOUNT): 38.69 + 1.00 = **39.69** ✓. En este ejemplo `payments.discounts` va vacío; puede venir lleno (ver [Descuentos del agregador](#descuentos-del-agregador)).
 
 <ResponseExample>
 ```json 200
