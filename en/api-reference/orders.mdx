@@ -342,7 +342,7 @@ authMethod: "bearer"
       </Expandable>
     </ParamField>
     <ParamField body="discounts" type="object[]">
-      Order-level discount rows for promos or coupons applied **against the store's revenue** (the store absorbs the cost). Each entry uses the **same price-band fields** as `totals[]` and `shippingCost[]`. `discountsValue` is the amount deducted, without tax. Fire does not subtract it again: the amount charged is already in `totals[]`. Aggregators may fill it and also declare their share as a `paymentMethods[]` entry. See [Aggregator discounts](#aggregator-discounts).
+      Rows that describe order-level discounts (promos, coupons). Each entry uses the **same price-band fields** as `totals[]` and `shippingCost[]`. `discountsValue` is the amount deducted, without tax. Fire does not subtract it again: the amount charged is already in `totals[]`. Aggregators may fill it and also declare their share as a `paymentMethods[]` entry. See [Aggregator discounts](#aggregator-discounts).
       <Expandable title="discounts[n]">
         <ParamField body="currencyCode" type="string">ISO 4217 currency code.</ParamField>
         <ParamField body="subtotalWithoutTaxes" type="string">Taxable base before discount.</ParamField>
@@ -463,7 +463,7 @@ Product lines, `payments.totals[]`, `payments.shippingCost[]`, and `payments.dis
 | `taxValue` | Tax on the base **after** the discount |
 | `total` | Total **after** the discount, with tax |
 
-In every band: `subtotalWithoutTaxes − discountsValue + taxValue = total`.
+On lines and in `payments.totals[]`: `subtotalWithoutTaxes − discountsValue + taxValue = total`.
 
 ## Shipping and discounts
 
@@ -518,7 +518,11 @@ For a discount that does not belong to one product (an order coupon, a bank disc
 
 Fire checks that **sum of line bases − (`total` − `taxValue`) = `discountsValue`**. If it matches, Fire stores it as an order discount. If not, Fire stores the total as received.
 
-If you combine product discounts with an order discount, send the **sum of all of them** in `payments.totals[0].discountsValue`.
+<Warning>
+  With tax on the lines, the sum of the lines minus the discount does not give the total: the discount's tax is left over. Where the order balance is validated strictly, spread the discount across the products in the recommended form.
+</Warning>
+
+If you combine product discounts with an order discount, send the **sum of all of them** in `payments.totals[0].discountsValue`. When combining, send the lines in the recommended form: with already-discounted lines Fire cannot recognize the form.
 
 <Note>
   In `BRL` Fire stores `payments.totals[]` as received, without recalculating it: send it already balanced (`subtotalWithoutTaxes − discountsValue + taxValue = total`).
@@ -637,7 +641,7 @@ The full discount breakdown for this example (all 7 modifiers):
 
 ## Aggregator discounts
 
-When an aggregator platform (iFood, Rappi, UberEats, etc.) applies a promotional discount to the customer, the **aggregator reimburses the store** for that amount — the store always receives the full price. This means the discount is not a deduction from the store's revenue and must **not** appear in `payments.discounts[]`.
+When an aggregator platform applies a discount, it declares its share as an additional entry in `payments.paymentMethods[]`. `payments.discounts[]` may come filled or empty: Fire does not subtract it.
 
 Model it instead as an extra entry in `payments.paymentMethods[]`:
 
@@ -645,7 +649,6 @@ Model it instead as an extra entry in `payments.paymentMethods[]`:
 |---|---|---|
 | Customer | Products + shipping + extra charges − aggregator discount | `paymentMethods[n]` with the real payment code (`CREDIT`, `CASH`, etc.) |
 | Aggregator | Discount amount (reimbursement to store) | `paymentMethods[n]` with `paymentMethodCode: "AGGREGATOR_DISCOUNT"` |
-| **Store receives** | **Full products + shipping + extra charges** | — |
 
 ### Required fields on the `AGGREGATOR_DISCOUNT` entry
 
@@ -660,11 +663,11 @@ Model it instead as an extra entry in `payments.paymentMethods[]`:
 
 ### Balance rule
 
-The sum of **all** `paymentMethods[].totalBill` entries — including the `AGGREGATOR_DISCOUNT` entry — must equal the gross order total:
+The sum of **all** `paymentMethods[].totalBill` entries — including the `AGGREGATOR_DISCOUNT` entry — must equal the amount charged for the products plus shipping and extra charges:
 
 ```
 SUM(paymentMethods[].totalBill)
-  = SUM(order.products[].price.totalPrice.total)
+  = payments.totals[0].total
   + SUM(payments.extraCharges[].total)
   + SUM(payments.shippingCost[].total)
 ```
@@ -975,11 +978,11 @@ What Fire does with each order:
         "currencyCode": "BRL",
         "subtotalWithoutTaxes": "27.50",
         "discountPercentage": "0.0000",
-        "discountsValue": "0.0000",
-        "subtotalIncludeDiscounts": "27.50",
+        "discountsValue": "2.00",
+        "subtotalIncludeDiscounts": "25.50",
         "taxesPercentage": "12.0000",
-        "taxValue": "3.30",
-        "total": "30.80"
+        "taxValue": "3.06",
+        "total": "28.56"
       }
     ],
     "shippingCost": [
@@ -997,10 +1000,10 @@ What Fire does with each order:
     "discounts": [
       {
         "currencyCode": "BRL",
-        "subtotalWithoutTaxes": "34.30",
+        "subtotalWithoutTaxes": "27.50",
         "discountPercentage": "0.0000",
         "discountsValue": "2.00",
-        "subtotalIncludeDiscounts": "32.30",
+        "subtotalIncludeDiscounts": "25.50",
         "taxesPercentage": "0.0000",
         "taxValue": "0.0000",
         "total": "2.00"
@@ -1011,7 +1014,7 @@ What Fire does with each order:
         "processor": "99",
         "currencyCode": "BRL",
         "transactionStatus": "APPROVED",
-        "totalBill": "32.30"
+        "totalBill": "32.06"
       }
     ]
   }
@@ -1152,15 +1155,15 @@ What Fire does with each order:
 |---|---:|---:|---:|---:|
 | Simple delivery | 8.99 | 1.73 | — | **10.72** |
 | Line discount + shipping | 15.12 | 3.92 | — | **19.04** |
-| Multi-product + promo | 30.80 | 3.50 | 2.00 | **32.30** |
+| Multi-product + promo | 28.56 | 3.50 | 2.00 (already in totals) | **32.06** |
 | Aggregator discount | 29.80 | 8.90 | — | **39.69** (CREDIT 38.69 + AGGREGATOR_DISCOUNT 1.00) |
 
 Calculation notes:
 
 - **Simple delivery:** 8.99 + 1.73 = **10.72**.
 - **Line discount:** 10% off 15.00 → tax on 13.50 → product **15.12**; shipping 3.50 + 12% VAT = **3.92**; **15.12 + 3.92 = 19.04**.
-- **Multi-product + promo:** burgers **25.80** + drink **5.00** = **30.80**; + shipping **3.50** = 34.30; − promo **2.00** = **32.30** paid.
-- **Aggregator discount:** products **29.80** + packaging **0.99** + shipping **8.90** = **39.69** gross; customer pays **38.69** (CREDIT) + aggregator reimburses **1.00** (AGGREGATOR_DISCOUNT) = **39.69** ✓. `payments.discounts` is empty.
+- **Multi-product + promo:** gross **30.80**; promo **2.00** without tax → charged for products **28.56**; + shipping **3.50** = **32.06** paid.
+- **Aggregator discount:** products **29.80** + packaging **0.99** + shipping **8.90** = **39.69** gross; customer pays **38.69** (CREDIT) + aggregator reimburses **1.00** (AGGREGATOR_DISCOUNT) = **39.69** ✓. In this example `payments.discounts` is empty; it may come filled (see [Aggregator discounts](#aggregator-discounts)).
 
 <ResponseExample>
 ```json 200
