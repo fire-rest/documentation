@@ -16,12 +16,12 @@ almost every design decision, so it is worth starting there.
 
 <CardGroup cols={2}>
   <Card title="Your channel" icon="cash-register">
-    Charges, requests the numbering, prints and injects the order. It knows no country's
-    fiscal rules.
+    Charges, injects the order, reads the response and prints. It knows no country's fiscal
+    rules.
   </Card>
   <Card title="Fire" icon="server">
-    Resolves the store, the issuer and the provider. Stores the request, asks for the
-    numbers, and tells you what can be printed.
+    Resolves the store, the issuer and the provider. Numbers the sale inside the injection and
+    tells you whether to carry on.
   </Card>
   <Card title="The fiscal provider" icon="stamp">
     Translates to the authority's codes, numbers with its country vocabulary, and submits
@@ -35,16 +35,9 @@ almost every design decision, so it is worth starting there.
 
 <Info>
   **One numbering contract, every gateway country.** Fire resolves internally which provider
-  matches each country. The numbering integration is the same in every country served by the
-  gateway (today Ecuador and Colombia): what changes is which fields come filled in the
-  response, not how you ask for it.
+  matches each country. The integration is the same in every country served by the gateway:
+  what changes is which fields come filled in, not how you ask for them.
 </Info>
-
-<Warning>
-  The timeline below uses `POST /fiscal/numbering`, which is **deprecated and is turned off at the
-  end of December 2026**. From then on numbering goes in the injection: see
-  [Numbering inside the injection](#numbering-inside-the-injection).
-</Warning>
 
 ## The timeline
 
@@ -56,13 +49,13 @@ sequenceDiagram
     participant Auth as Tax authority
     participant Cons as Your consumers
 
-    POS->>Fire: 1. POST /fiscal/numbering
+    POS->>Fire: 1. injects the paid order
     Fire->>Prov: 2. requests the numbering
     Prov-->>Fire: document + countryData (the country vocabulary)
-    Fire-->>POS: 3. document + graphic + printing
-    POS->>POS: 4. prints the receipt
-    POS->>Fire: 5. injects the order (same orderCode)
-    Fire->>Fire: 6. compensates the order with its numbering
+    Fire->>Fire: 3. stores the numbering with the order
+    Fire-->>POS: 4. fiscal.action (CONTINUE or REFUND)
+    POS->>Fire: 5. reads the document (Fiscal print v2)
+    POS->>POS: 6. prints the receipt
     Fire-->>Cons: order.opened / order.completed / order.cancelled
     Prov->>Auth: 7. submits the document
     Auth-->>Prov: approved
@@ -70,25 +63,21 @@ sequenceDiagram
     Fire-->>Cons: order.invoiced / order.reversed
 ```
 
-Steps 1 to 5 happen **with the customer waiting at the register**: seconds. From 6 onwards
+Steps 1 to 6 happen **with the customer waiting at the register**: seconds. From 7 onwards
 your channel is no longer involved.
 
 ## Numbering inside the injection
 
-<Note>
-  **Off by default**, and turned on per vendor. Until it is on, the timeline above stays as it is.
-  The numbering endpoints are turned off at the end of December 2026: plan the change before then.
-</Note>
+You inject the paid sale and Fire numbers it in the same request —or when the charge is
+confirmed, for an order born open—. Fire builds what goes to the provider from the order. The
+response tells the register whether to carry on (`fiscal.action`: `CONTINUE` or `REFUND`). The
+document is read afterwards with [Fiscal print v2](/en/api-reference/fiscal-print) using the
+order's `data.id`: it carries `fiscalRepresentation`. With `REFUND` there is nothing to print.
 
-With it on, steps 1 to 5 become one: you inject the paid sale and Fire numbers it in the same
-request —or when the charge is confirmed, for an order born open—. What goes to the provider is the
-same your register sends to `POST /fiscal/numbering` today, built from the order. The response tells
-the register whether to carry on (`fiscal.action`: `CONTINUE` or `REFUND`). The document is read
-afterwards with [Fiscal print v2](/en/api-reference/fiscal-print) using the order's `data.id`: it
-carries `fiscalRepresentation`. With `REFUND` there is nothing to print.
-
-Before turning it on, your registers must read `fiscal.action` and give the money back with
-`REFUND`. Details: [Inject order](/en/api-reference/inject-order-partners#fiscal-numbering-at-injection)
+It is turned on per vendor (off by default). Before turning it on, your registers must read
+`fiscal.action` and give the money back with `REFUND`. The injection can take up to about 5 s
+longer (the wait for the provider): give your HTTP client a generous timeout. Details:
+[Inject order](/en/api-reference/inject-order-partners#fiscal-numbering-at-injection)
 and [Confirm payment](/en/api-reference/confirm-payment#fiscal-numbering-on-charge).
 
 ### Voiding inside the cancellation
@@ -100,13 +89,13 @@ note the order is not cancelled (`409 FISCAL_VOID_FAILED`). Details:
 
 ## Where the fiscal data shows up
 
-The numbering does not stay locked inside this endpoint. It travels through the order
-lifecycle at **two distinct moments**, and they should not be conflated.
+The numbering does not stay in the injection response. It travels through the order lifecycle
+at **two distinct moments**, and they should not be conflated.
 
 ### 1. What we compensate at injection
 
-When you inject the order, Fire enriches it with the numbering you already obtained. That
-data travels in the normal lifecycle events:
+When Fire numbers the order, it stores the numbering with it. That data travels in the normal
+lifecycle events:
 
 | Event | When |
 |---|---|
@@ -128,7 +117,7 @@ triggers the two outcome events:
 | [`order.reversed`](/en/events/order-reversed) | The authority **confirmed the cancellation** of an already authorized document |
 
 <Info>
-  That is the separation to keep clear end to end: **you request the numbering and it
+  That is the separation to keep clear end to end: **the numbering comes out of the injection and
   compensates the order; the authorization arrives on its own and compensates the outcome.**
   A numbered document may never reach `order.invoiced` if the authority rejects it.
 </Info>
@@ -188,8 +177,7 @@ The three provider fields are **not the same thing**, which is why they travel a
 
 - **`providerCode`** is **our** adapter identifier (`hio`). It says which integration numbered.
 - **`providerIdentity`** belongs to the provider and **has a shape**: `name`, `version` and
-  `reference`. That `reference` is the one you quote back to them when a case needs escalating
-  — it is not your `Idempotency-Key`.
+  `reference`. That `reference` is the one you quote back to them when a case needs escalating.
 - **`providerMetadata`** is an **opaque bag**: no guaranteed shape, the provider owns the keys
   and may change them without notice. It is for pasting into a support ticket.
 
@@ -208,94 +196,52 @@ block above, so they read the same.
 The full field-by-field reference lives in
 [`order.opened`](/en/events/order-opened#data-fiscalrepresentation).
 
-## The three rules to understand
+## The two rules to understand
 
 <AccordionGroup>
   <Accordion title="Numbered is not authorized" icon="scale-balanced">
-    The response carries **two states, and they are never merged**:
+    There are **two states, and they are never merged**:
 
-    - `requestStatus` — did I get numbers to print?
-    - `documentStatus` — did the authority approve it?
+    - `fiscal.requestStatus`, in the injection response — did I get numbers to print?
+    - `lastKnown.fiscal.status`, in the order events — did the authority approve it?
 
-    At numbering time the second one is **always** `PENDING`. That is not a problem: in most
-    countries the receipt is handed over before the authority sees it. If your integration
-    collapses both into one field, at some point you will tell a customer their invoice is
-    authorized when it only has a number.
+    When the injection responds, the authority has not seen the document yet. That is not a
+    problem: in most countries the receipt is handed over before the authority sees it. If your
+    integration collapses the two into one field, at some point you will tell a customer their
+    invoice is authorized when it only has a number.
   </Accordion>
 
-  <Accordion title="Fire never stops you, but the account can" icon="shield-check">
-    Fire **never** returns an error that leaves you guessing. Whatever fails, the response
-    carries an explicit decision in `policy.numberingFailure.action`.
+  <Accordion title="Fire does not stop you, but the account can" icon="shield-check">
+    Whatever goes wrong with numbering, the response carries an explicit decision in
+    `fiscal.action`. The account configures, per vendor, what happens when numbering failed.
 
-    What changed: that decision **is not always to carry on**. The account configures, per
-    vendor, what happens when numbering did not work.
+    - **`CONTINUE`** — the default. The order is created; if numbering failed, it is created
+      without a number.
+    - **`REFUND`** — the order is **not created**: the injection responds `400`. You give the
+      money back at the counter, [report the lost sale](/en/api-reference/lost-sales#if-your-vendor-numbers-at-injection)
+      and do not resend the order.
 
-    - **`CONTINUE`** — the default, and the behaviour you already know. Print according to
-      `printing.mode` — usually a non-fiscal ticket — and inject the order anyway. The receipt
-      is resolved later.
-    - **`REFUND`** — give the money back at the counter and **do not inject the order**. That
-      sale did not happen; it has to be [reported](/en/api-reference/lost-sales) or no
-      trace remains that money changed hands.
-
-    **In both cases: do not hold the sale or retry in a loop with the customer in front of
-    you.** The money has already been charged.
-
-    <Warning>
-      **With `CONTINUE`, nothing completes it on its own.** To get the receipt you must call
-      again with the **same `orderCode`** — Fire resumes the request and asks the provider
-      again. A `202` nobody retries stays that way forever.
-
-      With `REFUND` it is the opposite: **do not retry**. Numbering a sale you refunded would
-      produce a receipt for something that did not happen.
-    </Warning>
-  </Accordion>
-
-  <Accordion title="Fire decides what gets printed, not you" icon="print">
-    The `printing` block is not a deduction from whether there is a document: it is a
-    **legal rule of the country**. In Ecuador under contingency the receipt exists and is
-    printed even though the authority has not seen it yet; in a country that forbids printing
-    before approval, `printable` would come as `false` with the document present.
-
-    If each channel derived that rule on its own, one of them would get it wrong — and that
-    mistake only surfaces in an audit.
+    **Decide on `fiscal.action`**, not on `requestStatus` or on the text of `failure.message`. And
+    do not hold the sale with the customer standing there: the money has already been charged.
   </Accordion>
 </AccordionGroup>
 
-## Idempotency: three layers
+## Idempotency
 
-A sale charged twice is a money problem; **a sale numbered twice is a fiscal problem**, and
-it cannot be fixed with a deploy. Hence three barriers:
+A sale charged twice is a money problem; **a sale numbered twice is a fiscal problem**, and a
+deploy does not fix it.
 
-<Steps>
-  <Step title="Your Idempotency-Key">
-    You generate it, one per sale, and reuse it on every retry of that same sale. It is what
-    keeps a network failure from consuming a second sequential.
+The numbering is tied to the `orderId`. Retrying the injection with the same `orderId` does not
+number again: if the order had already gone in, the response is `409`. The same `orderId` with a
+different `orderCode` is not numbered again either: if the order exists you get the usual `409`;
+if it does not, it is a numbering failure (`FISCAL_IDEMPOTENCY_CONFLICT`) that the policy
+resolves. See [Duplicates](/en/api-reference/inject-order-partners#duplicates).
 
-    If you reuse it with a different body, Fire answers `409`: those are two different
-    operations.
-  </Step>
-  <Step title="The natural key">
-    `country + orderCode + operation`. It protects you even if your channel regenerates the
-    `Idempotency-Key` on every attempt — the most common implementation mistake.
+## Voiding
 
-    It is also why the `orderCode` **must be unique per account and country**: if two stores
-    use the same one, Fire stops before issuing.
-  </Step>
-  <Step title="The provider's">
-    The same triple, on the other side. Both keys being identical is what makes a collision
-    surface on both ends at once, instead of showing up months later as two receipts for one
-    sale.
-  </Step>
-</Steps>
-
-## Cancelling
-
-Requested with `operation: "CANCEL"` and **the original sale's `orderCode`**. Nothing else.
-
-Your point of sale **does not need to store any identifier of ours**: Fire finds the original
-document through the natural key. That is deliberate — a kiosk that gets reinstalled or a
-register that gets replaced would lose that data, and the sale could never be voided. The
-`orderCode`, on the other hand, is printed on the ticket.
+You void by cancelling the order, with [void at cancellation](#voiding-inside-the-cancellation).
+You look it up by **the external id you gave it** when injecting: your point of sale **does not
+need to store any identifier of ours**.
 
 Which instrument materializes the cancellation is decided by the country: in Ecuador it is a
 credit note with its own sequential; in Brazil, a cancellation event that produces no new
@@ -316,29 +262,42 @@ voided invoice and the whole invoice in `history`.
 It happens: the network drops right after Fire numbered. The receipt exists and you do not
 have it.
 
+Retry the injection with the same `orderId`: it is safe. It is not numbered again, and if the
+order had already gone in the response is `409` with its `data.id`. With that id you read the
+document in [Fiscal print v2](/en/api-reference/fiscal-print).
+
+If all you have is the `orderCode`, the order's fiscal requests can also be looked up by it:
+
 ```
 GET /api/v1/external/fiscal/numbering?orderCode=EC-K004-42-1786579046934
 ```
 
-This query is deprecated too and is turned off at the end of December 2026.
-
-Returns `items[]` with every document of that order — possibly two, the invoice and its
-cancellation. This is why the `orderCode` must be the same string in the numbering and in the
-injection: it is the only thing left in your hand.
+This query is deprecated and is turned off at the end of December 2026. It returns `items[]`
+with every document of that order — there can be two, the invoice and its cancellation. See
+[List an order's requests](/en/api-reference/fiscal-documents-query).
 
 ## Before going to production
 
-<Check>Your `orderCode` is unique per account and country, and identical in numbering and injection.</Check>
-<Check>You store the `Idempotency-Key` with the order and reuse it on retries.</Check>
-<Check>Each device declares its own `device.externalId` — two registers in a store do not share one.</Check>
-<Check>You branch on `printing.mode`, not on the HTTP status code.</Check>
+<Check>Your `orderId` is one per sale, and you reuse it on every retry of the injection.</Check>
+<Check>Every order carries `device.uid`: without it, numbering fails with `FISCAL_DEVICE_MISSING`.</Check>
+<Check>Your HTTP client waits up to about 5 s longer on the injection and on the cancellation.</Check>
+<Check>You decide on `fiscal.action`, not on `requestStatus` or on the HTTP status code.</Check>
+<Check>With `REFUND` you give the money back, report the lost sale and do not resend the order.</Check>
 <Check>You print `documentNumber` exactly as it arrives, without recomposing it from `establecimiento`, `puntoEmision` and `secuencial`.</Check>
 <Check>You iterate `countryData` instead of indexing fixed keys: the numbering country sets them, and in Colombia there is no `claveAcceso`.</Check>
 <Check>You iterate over the keys of `graphic` instead of looking for fixed fields.</Check>
 <Check>You do not branch on `providerMetadata` keys: it is the provider’s opaque bag and it changes without notice.</Check>
 <Check>Your reconciliation accounts for the credit note being the top document after a cancellation, with the invoice in `history`.</Check>
-<Check>On `202` you print provisional and inject anyway, without retrying in a loop.</Check>
 
-<Card title="Endpoint reference (deprecated)" icon="code" href="/en/api-reference/fiscal-documents">
-  Fields, responses and per-country examples.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Inject order (partners)" icon="code" href="/en/api-reference/inject-order-partners#fiscal-numbering-at-injection">
+    Numbering at injection: response, failure codes and errors.
+  </Card>
+  <Card title="Cancel order (partners)" icon="ban" href="/en/api-reference/cancel-order-partners#the-order-of-the-steps-depends-on-the-fiscal-gateway">
+    Void at cancellation and its rejections.
+  </Card>
+  <Card title="Are you a fiscal provider?" icon="plug" href="/en/fiscal-providers/overview">
+    This guide is for whoever **consumes** the numbering. If you are going to **provide** it,
+    the contract you have to implement is a different one.
+  </Card>
+</CardGroup>

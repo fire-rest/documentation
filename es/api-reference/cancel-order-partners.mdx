@@ -20,30 +20,6 @@ diferencia del endpoint de backoffice, no necesitas guardar nuestro UUID interno
 Es la parte que más se equivoca al integrar, y la única donde el orden importa.
 
 <Tabs>
-  <Tab title="Con numeración por gateway">
-    El comprobante lo numera Fire, así que **la anulación fiscal va primero**:
-
-    <Steps>
-      <Step title="Anular el comprobante">
-        `POST /api/v2/external/fiscal/numbering` con `operation: "CANCEL"`. Devuelve la nota
-        de crédito. Ver [Numeración fiscal v2](/es/api-reference/fiscal-documents-v2).
-      </Step>
-      <Step title="Cancelar la orden">
-        Recién ahora, este endpoint.
-      </Step>
-    </Steps>
-
-    Es el mismo patrón que la emisión —primero el hecho fiscal, después la orden—, y por eso
-    es fácil de recordar: **se anula igual que se emite**.
-
-    Si inviertes los pasos, este endpoint responde `409` con
-    `FISCAL_REPRESENTATION_NOT_VOIDED`. No es transitorio: reintentar no lo arregla.
-
-    <Note>
-      `/fiscal/numbering` está deprecado: sigue funcionando hasta fines de diciembre de 2026, y lo
-      reemplaza anular al cancelar (el tercer tab). Ver [Numeración fiscal v2](/es/api-reference/fiscal-documents-v2).
-    </Note>
-  </Tab>
   <Tab title="Sin numeración por gateway">
     No hay anulación previa que pedir: **se cancela directo**, con este endpoint y nada más.
   </Tab>
@@ -56,9 +32,6 @@ Es la parte que más se equivoca al integrar, y la única donde el orden importa
       [`fiscal.fiscalRepresentation`](#el-bloque-fiscal-de-la-respuesta), lista para imprimir.
     - Si la nota de crédito no sale, `409` y **la orden no se cancela**. Qué hacer lo dicen `code` y
       `data.retryable`: ver las [reglas de la anulación al cancelar](#fiscal-gateway-anular-al-cancelar).
-    - Si tu caja anuló antes por `/fiscal/numbering` y la política aprueba, el cancel da `200` con
-      **esa misma** nota de crédito en `fiscal.fiscalRepresentation`: Fire no emite otra. La política
-      corre igual: si el día cerró o una regla de la cuenta niega, hay `409` aunque la nota exista.
     - Si el emisor ya anuló el documento (el estado fiscal de la orden pasó a `cancelled` por su
       callback) y la orden sigue viva, el cancel da `200` y la orden se cancela: Fire no pide otra
       nota de crédito. La política corre igual.
@@ -72,18 +45,18 @@ Es la parte que más se equivoca al integrar, y la única donde el orden importa
   </Tab>
 </Tabs>
 
-Fire resuelve solo cuál de los tres casos aplica, por la configuración de esa cuenta, país y
-vendor. **No tienes que averiguarlo**: si te toca pedir la nota de crédito antes, el `409` te lo
-dice (`FISCAL_REPRESENTATION_NOT_VOIDED`).
+Fire resuelve solo cuál de los dos casos aplica, por la configuración de esa cuenta, país y
+vendor. **No tienes que averiguarlo.** Si el vendor numera y no tiene anular al cancelar, el
+cancel responde `409` con `FISCAL_REPRESENTATION_NOT_VOIDED`: pide que se prenda anular al
+cancelar para tu vendor.
 
 <ParamField header="Authorization" type="string" required>
   `Bearer <api-key>` con scope `orders:write`, acotada a un vendor.
 </ParamField>
 
 <ParamField query="locale" type="string" default="es">
-  Idioma del motivo de un rechazo: `es`, `en` o `pt`. Es el mismo parámetro que ya usan
-  [Elegibilidad](/es/api-reference/cancellation-eligibility) y
-  [Numeración fiscal](/es/api-reference/fiscal-documents-v2).
+  Idioma del motivo de un rechazo: `es`, `en` o `pt`. Es el mismo parámetro que ya usa
+  [Elegibilidad](/es/api-reference/cancellation-eligibility).
 
   Va en la URL:
 
@@ -190,7 +163,7 @@ mostrarle a una persona y puede cambiar o traducirse sin aviso.
 |---|---|---|
 | `CANCELLATION_IN_PROGRESS` | Ya hay una cancelación disparada. | No reintentar: volver a consultar la orden. |
 | `ORDER_NOT_CANCELLABLE` | La orden ya está cerrada o cancelada. | Nada: es estado terminal. |
-| `FISCAL_REPRESENTATION_NOT_VOIDED` | Solo en vendors **sin** anular al cancelar: hay factura y todavía no hay nota de crédito. | Pedir primero la anulación fiscal, esperar la respuesta, y recién ahí cancelar. |
+| `FISCAL_REPRESENTATION_NOT_VOIDED` | Solo en vendors **sin** anular al cancelar: hay factura y todavía no hay nota de crédito. | Pedir que se prenda anular al cancelar para el vendor y volver a cancelar. |
 | `BUSINESS_DAY_CLOSED` | La orden es de un día de negocio ya cerrado, o anterior al activo. | No se cancela por API: corresponde un ajuste contable. |
 | `CANCELLATION_POLICY_DENIED` | Lo negó una regla que configuró la cuenta. | Leer `message`: el motivo lo escribió el cliente. |
 | `FISCAL_VOID_FAILED` | Solo con anular al cancelar: la nota de crédito no salió, así que la orden **no** se canceló. Agrupa cuatro casos (abajo). | Decidir por `code` + `data.retryable`: con `true`, reintentar el mismo pedido; con `false`, corregir la configuración o escalar, según la regla. |
@@ -210,7 +183,7 @@ sirve para una cosa:
 
 <Warning>
   Un `200` significa que **la orden** quedó cancelada. Si el documento fiscal ya está anulado
-  depende del caso: con numeración por gateway lo anulaste tú en el paso previo; con anular al
+  depende del caso: con anular al
   cancelar lo anuló Fire en este mismo pedido, y la nota de crédito viene en `fiscal`; con emisión
   nativa se resuelve después, por el callback del proveedor.
 </Warning>
@@ -254,7 +227,7 @@ las dispara.
 |---|---|---|---|---|
 | Ya hay una cancelación en curso | `CANCELLATION_IN_PROGRESS` | El estado fiscal de la orden es `cancelling`: otra cancelación ya está corriendo. | Esta orden ya tiene una cancelación en curso. No la reintentes: vuelve a consultar la orden para ver cómo quedó. | No reintentar: volver a consultar la orden. |
 | La orden ya no está en un estado cancelable | `ORDER_NOT_CANCELLABLE` | La orden está `FORCE_CLOSED` o `CANCELLED`. | — | Nada: es estado terminal. |
-| Falta emitir la nota de crédito | `FISCAL_REPRESENTATION_NOT_VOIDED` | Solo en vendors **sin** anular al cancelar: hay factura y todavía no hay nota de crédito. | Pide primero la anulación fiscal, espera la respuesta, y después cancela la orden. | Anular con `/fiscal/numbering` (`operation: "CANCEL"`) y recién después cancelar. `/fiscal/numbering` se depreca a fines de diciembre de 2026 y lo reemplaza anular al cancelar: ver [Numeración fiscal v2](/es/api-reference/fiscal-documents-v2). |
+| Falta emitir la nota de crédito | `FISCAL_REPRESENTATION_NOT_VOIDED` | Solo en vendors **sin** anular al cancelar: hay factura y todavía no hay nota de crédito. | Pide primero la anulación fiscal, espera la respuesta, y después cancela la orden. | Pedir que se prenda [anular al cancelar](#el-orden-de-los-pasos-depende-del-gateway-fiscal) para el vendor y volver a cancelar. Con anular al cancelar, Fire pide la nota de crédito dentro del mismo cancel. |
 | El día de negocio está cerrado | `BUSINESS_DAY_CLOSED` | La orden es de un día de negocio ya cerrado, o anterior al activo. | La orden es de un día ya cerrado. Reabre el día, o haz una nota de crédito o un ajuste. | No se cancela por API mientras el día siga cerrado. |
 
 ### Fiscal Gateway (anular al cancelar)
