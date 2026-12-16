@@ -72,6 +72,12 @@ Reglas:
 - product.updated y product.availability_changed usan `targets[]` — un solo evento cubre todas las tiendas afectadas
 - stores.sync y menus.sync: batches de hasta 50 items, con batchIndex/batchTotal
 
+## Documentar lo nuevo — skill `documentar`
+
+Cuando pidan documentar un área o ponerse al día ("documenta KDS"), leer
+`.claude/skills/documentar/SKILL.md`: revisa qué llegó a producción desde el último changelog,
+escribe los manuales, saca las capturas, anuncia y abre el PR. Usa las dos skills de abajo.
+
 ## Manuales de usuario — usá la skill `user-manual-feature`
 
 Antes de crear o editar cualquier archivo en `en|es|pt/manuals/`, leé
