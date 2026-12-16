@@ -36,8 +36,8 @@ where the account, the store, and the customer come from:
 | | `/api/v2/external/orders` | `/api/v2/pos/orders` |
 |---|---|---|
 | Account | Your API key's vendor | The shift's |
-| Store | The one in `store.code` | The shift's: `store.code` and `store.vendor_uid` must be that store's; otherwise `403` with `code: STORE_CODE_MISMATCH` or `STORE_VENDOR_MISMATCH` |
-| Customer | `customer.uid` (see [Customer identity](#customer-identity)) | The register: Fire uses the shift's terminal. `customer.uid` and the customer headers are not read |
+| Store | The one in `store.code` and `store.vendor_uid` | The shift's: `store.code` and `store.vendor_uid` must be that store's. Without `store.code`, `400` with `code: STORE_CODE_REQUIRED`; with another code or vendor, `403` with `code: STORE_CODE_MISMATCH` or `STORE_VENDOR_MISMATCH` |
+| Customer | A customer header or `customer.uid` (see [Customer identity](#customer-identity)) | The register: Fire uses the shift's terminal. `customer.uid` and the customer headers are not read |
 | Currency | The currency of the vendor's country in Fire | The same |
 
 ## Authentication
@@ -61,32 +61,36 @@ where the account, the store, and the customer come from:
 
 ## Customer identity
 
-On `/api/v2/external/orders`, send the customer id in **`customer.uid`**. Fire stores it as an
-anonymous customer when the channel is `POS`, `KIOSK`, or `COUNTER`, and as a registered customer on
-the other channels.
+On `/api/v2/external/orders`, Fire takes the customer id in this order:
 
-While you migrate, Fire also accepts the id in one of these headers, as in the previous format. If
-you send `customer.uid`, it wins over the headers. If no id arrives, or both headers arrive, the
-order is rejected with `400` `VALIDATION_ERROR`.
+1. The `customer_uid` header.
+2. The `anonymous_customer_uid` header.
+3. `customer.uid` in the body.
 
-<ParamField header="anonymous_customer_uid" type="string">
-  Fallback for `customer.uid`: identifier of the device's anonymous session.
-</ParamField>
+**A header wins over the body**: if a customer header arrives, `customer.uid` is not used. If no id
+arrives, or both headers arrive, the order is rejected with `400` `VALIDATION_ERROR`. Fire stores the
+id as an anonymous customer when the channel is `POS`, `KIOSK`, or `COUNTER`, and as a registered
+customer on the other channels.
 
 <ParamField header="customer_uid" type="string">
-  Fallback for `customer.uid`: identifier of a registered customer.
+  Identifier of a registered customer. It wins over `customer.uid`. Don't send it together with
+  `anonymous_customer_uid`.
+</ParamField>
+
+<ParamField header="anonymous_customer_uid" type="string">
+  Identifier of the device's anonymous session. It wins over `customer.uid`.
 </ParamField>
 
 ## Amount format
 
 | Rule | Value |
 |---|---|
-| Type | **Decimal text** (`"83.30"`), never a JSON number |
+| Type | **Text** (`"83.30"`). In prices and in `payment_methods[].total`, a JSON number gets `400` `VALIDATION_ERROR` |
 | Scale | Currency units (`"83.30"`), not cents |
-| Decimals | Up to **4**. With more than 4, `400` `VALIDATION_ERROR` |
-| Sign | Non-negative. Only a modifier that subtracts can carry a negative `net_price`, `subtotal_before_taxes`, and `gross_price` |
-| Empty | A required amount does not accept `""` or `null`. Empty `customer_cash_amount` and `change_amount` count as `0` |
-| Quantity | Text of a positive integer (`"2"`). `"1.5"` gets `400` |
+| Decimals | Fire calculates with **4** decimals. An amount with more is not rejected: it is rounded to 4. Lines and totals are stored with 2 decimals, or with the unit of your account's [amount rounding](#what-you-see-afterwards) |
+| Sign | `discounts[]`, `shipping_cost[]`, `extra_charges[]`, `customer_cash_amount`, and `change_amount` don't accept negatives (`400`). In prices, only a modifier that subtracts carries a negative `net_price`, `subtotal_before_taxes`, and `gross_price` |
+| Empty | `null` is not accepted in a required amount. In prices, `""` is read as `0`; in `discounts[]`, `shipping_cost[]`, and `extra_charges[]`, `""` gets `400`. Empty `customer_cash_amount` and `change_amount` count as `0` |
+| Quantity | Text of a positive integer (`"2"`). A quantity with decimals is not rejected: Fire stores it rounded to an integer. Always send integers. A quantity that rounds to `0` or less gets `400` |
 
 Some fields were sent as numbers in the previous format: `taxes[].base`, `taxes[].amount`,
 `extra_charges[].rate` and, in the payment metadata, `tendered_amount`, `exchange_rate`, and
@@ -108,13 +112,16 @@ gives. Inside an object, `required` applies when you send that object.
   Unique order code in your system. It is **the order's id**: Fire stores it as the external order id
   (`external_order_id` in the response) and as the order code, and uses it to detect duplicates — if
   an order with that code already exists for your vendor, the response is `409`. Retry a sale always
-  with the same `order_code`. Example: `"BR-K000-05-1793063248"`. Without it: `400`.
+  with the same `order_code`. Example: `"BR-K000-05-1793063248"`. Without it, or with `""`, the
+  response is `400` `VALIDATION_ERROR`.
 </ParamField>
 
 <ParamField body="currency_code" type="string">
   <Tip>New in the Fire order contract.</Tip>
-  Order currency, three uppercase letters (`USD`, `BRL`). Optional: the order's currency is the one of
-  the vendor's country in Fire, and this field is only used if the country has none.
+  Order currency: three uppercase letters (`USD`, `BRL`) or `Points`. Optional. The order's currency
+  is the one of the vendor's country in Fire. If the country has none, Fire uses the first price's
+  (`order_lines[0].price.unit_price[0].currency_code`) and, if that is missing, this one. With none,
+  `400` `VALIDATION_ERROR`. A value that is not a currency code is ignored.
 </ParamField>
 
 <ParamField body="store_uid" type="string">Store UID. Optional: if missing, Fire uses `store.uid`.</ParamField>
@@ -128,10 +135,11 @@ comes as `PENDING`, the order stays open, pending payment, and is charged later 
 
 ### Channel, service, store, and delivery
 
-<ParamField body="channel" type="object" required>
-  Sales channel.
+<ParamField body="channel" type="object">
+  Sales channel. **Recommended: send it always.** Without it, the order is stored with no channel:
+  the account's per-channel rules don't apply and the customer is stored as registered.
   <Expandable title="channel">
-    <ParamField body="code" type="string" required>Channel code (e.g. `POS`, `KIOSK`, `APP`). It is the channel the order is stored with, and the one the account's per-channel rules use.</ParamField>
+    <ParamField body="code" type="string" required>Channel code (e.g. `POS`, `KIOSK`, `APP`). It is the channel the order is stored with, and the one the account's per-channel rules use. It accepts `""`, which is the same as sending no channel.</ParamField>
     <ParamField body="uid" type="string">Channel UID in Fire.</ParamField>
     <ParamField body="metadata" type="object">Free channel data.</ParamField>
   </Expandable>
@@ -148,11 +156,14 @@ comes as `PENDING`, the order stays open, pending payment, and is charged later 
 </ParamField>
 
 <ParamField body="store" type="object" required>
-  Store of the sale. Fire finds it by `code` and the vendor: an unknown store gives `404`.
+  Store of the sale. Fire finds it by `code` and `vendor_uid`. The shape validation does not require
+  it, but without `store`, or without one of those two fields, Fire can't find the store: `404`
+  `NOT_FOUND`. An unknown store also gives `404`. On `/api/v2/pos/orders` it must be the shift's
+  store (see [Two entries, one contract](#two-entries-one-contract)).
   <Expandable title="store">
     <ParamField body="code" type="string" required>Store code. Example: `"K000"`.</ParamField>
     <ParamField body="uid" type="string" required>Store UID.</ParamField>
-    <ParamField body="vendor_uid" type="string" required>Store vendor, `account.country.vendor`. Example: `"51.1.10"`. The order's currency comes from its country.</ParamField>
+    <ParamField body="vendor_uid" type="string" required>Store vendor, `account.country.vendor`. Example: `"51.1.10"`. It tells apart stores with the same code in different countries.</ParamField>
     <ParamField body="name" type="string">Store name. Optional: Fire uses the store's name in Fire.</ParamField>
     <ParamField body="vendor_name" type="string">Vendor name.</ParamField>
     <ParamField body="latitude" type="string">Store latitude. If missing, the store's in Fire.</ParamField>
@@ -160,20 +171,22 @@ comes as `PENDING`, the order stays open, pending payment, and is charged later 
   </Expandable>
 </ParamField>
 
-<ParamField body="fulfillment" type="object" required>
-  How the order is handed over.
+<ParamField body="fulfillment" type="object">
+  How the order is handed over. Optional: without it, or if it is not an object, the order is a
+  pickup at the store.
   <Expandable title="fulfillment">
-    <ParamField body="method" type="string" required>How the order is handed over. `DELIVERY` is a delivery; any other value (`POS`, `KIOSK`…) is a pickup at the store. Stored as the order's shipping method.</ParamField>
-    <ParamField body="details" type="object">Delivery data: `buzzer_name` (name used to call the customer) and, for a delivery, `main_street`, `secondary_street`, `city`, `country` (`name` is also accepted), `zip_code`, `reference`, `latitude`, `longitude`, and `additional_info.deliveryConfirmationCode`. All text, optional. Stored as the order's delivery address.</ParamField>
+    <ParamField body="method" type="string">How the order is handed over. `DELIVERY` is a delivery; any other value (`POS`, `KIOSK`…) is a pickup at the store. Without it, it is a pickup too. Stored as-is as the order's shipping method.</ParamField>
+    <ParamField body="details" type="object">Delivery data: `buzzer_name` (name used to call the customer) and, for a delivery, `main_street`, `secondary_street`, `city`, `country` (`name` is also accepted), `zip_code`, `reference`, `latitude`, `longitude`, and `additional_info.deliveryConfirmationCode`. All optional. Text is expected; another value is not rejected and is stored as-is. Stored as the order's delivery address.</ParamField>
   </Expandable>
 </ParamField>
 
 ### Device and operator
 
-<ParamField body="device" type="object" required>
-  Device that recorded the sale.
+<ParamField body="device" type="object">
+  Device that recorded the sale. **Recommended: send it always.** Without it, the order is stored
+  with no station (`null`).
   <Expandable title="device">
-    <ParamField body="uid" type="string" required>Device identifier. Fire stores it as the order's station; fiscal numbering and the cash closing use it.</ParamField>
+    <ParamField body="uid" type="string" required>Device identifier. Fire stores it as the order's station; fiscal numbering and the cash closing use it. It accepts `""`, which leaves the station as `null`.</ParamField>
     <ParamField body="name" type="string">Device name. Example: `"K000-POS-1"`.</ParamField>
     <ParamField body="platform" type="string">
       Device platform: `web`, `android`… Up to 50 characters. Fiscal numbering uses it to shape the
@@ -195,15 +208,17 @@ comes as `PENDING`, the order stays open, pending payment, and is charged later 
 
 ### Customer and billing
 
-<ParamField body="customer" type="object" required>
-  Customer data. Stored as the order's customer (`client` in events).
+<ParamField body="customer" type="object">
+  Customer data. Stored as the order's customer (`client` in events). Optional: without it, the first
+  and last name are empty. On `/api/v2/external/orders` the customer id must arrive in a header or in
+  `customer.uid`.
   <Expandable title="customer">
-    <ParamField body="uid" type="string" required>Customer id. On `/api/v2/external/orders` it is required, unless you send one of the fallback headers (see [Customer identity](#customer-identity)). On `/api/v2/pos/orders` Fire sets it.</ParamField>
+    <ParamField body="uid" type="string">Customer id. On `/api/v2/external/orders` it is used only if no customer header arrives: **a header wins over `customer.uid`** (see [Customer identity](#customer-identity)). On `/api/v2/pos/orders` it is not read: Fire uses the shift's terminal.</ParamField>
     <ParamField body="name" type="string" required>First name. It can be `""`. Example: `"CONSUMIDOR"`.</ParamField>
     <ParamField body="last_name" type="string" required>Last name. It can be `""`.</ParamField>
     <ParamField body="phone" type="string">Phone.</ParamField>
     <ParamField body="email" type="string">Email. **The fiscal document is sent to this address**: billing's email does not reach numbering.</ParamField>
-    <ParamField body="gov_id_type" type="string">Customer's document type: a code from Fire's [document types](/en/api-reference/fiscal-document-types) catalog. It goes together with `gov_id_number`: both or neither. If missing, the customer is stored with the document from `billing`.</ParamField>
+    <ParamField body="gov_id_type" type="string">Customer's document type: a code from Fire's [document types](/en/api-reference/fiscal-document-types) catalog. It is used only if it comes with `gov_id_number`. If one of the two is missing, the customer is stored with the document from `billing`.</ParamField>
     <ParamField body="gov_id_number" type="string">Customer's document number.</ParamField>
     <ParamField body="external_id" type="string">Customer id in your system. Stored as the customer's `externalId`.</ParamField>
     <ParamField body="birthdate" type="string"><Tip>New in the Fire order contract.</Tip>Customer's date of birth. Optional.</ParamField>
@@ -230,12 +245,14 @@ comes as `PENDING`, the order stays open, pending payment, and is charged later 
 ### Metadata
 
 <ParamField body="metadata" type="object | null">
-  Additional sale data. Keys not listed here are ignored and listed in `warnings` (see
-  [Fields no longer used](#fields-no-longer-used)).
+  Additional sale data. Fire uses only the keys in this list. The ones in
+  [Fields no longer used](#fields-no-longer-used) are listed in `warnings`; any other key is dropped
+  without a warning.
   <Expandable title="metadata">
-    <ParamField body="display_code" type="string">Short number used to call the order, the one the customer sees. Example: `"48K"`.</ParamField>
-    <ParamField body="orderCode" type="string">Another name for `display_code`. `orderCode` wins if both come.</ParamField>
-    <ParamField body="kiosk" type="object">Kiosk data: `ip`, `invoice_print`, `invoice_email`.</ParamField>
+    <ParamField body="display_code" type="any">Short number used to call the order, the one the customer sees. Example: `"48K"`. Text is expected, but it accepts any JSON value and stores it as-is.</ParamField>
+    <ParamField body="orderCode" type="any">Another name for `display_code`. `orderCode` wins if both come. It accepts any JSON value.</ParamField>
+    <ParamField body="kiosk" type="object">Kiosk data: `ip`, `invoice_print` (default `true`), and `invoice_email`. Each accepts any JSON value and is stored as-is. If `kiosk` is not an object, it is ignored; it never rejects the order.</ParamField>
+    <ParamField body="comment" type="string">Order comment when you don't send `comment` at the root.</ParamField>
     <ParamField body="benefits" type="object[]">
       Coupons or promotions behind the discounts. Each one: `id`, `code`, `name` and `additional_info`
       (`description`, `scope`, `type`, `item_id`, `line_hash`, `percentage`, `value`, `base_value`,
@@ -275,10 +292,13 @@ comes as `PENDING`, the order stays open, pending payment, and is charged later 
       required), `operation` (optional, reserved: Fire accepts it and does not use it yet), and
       `selected_modifiers[]`. Each modifier has `item_id`, `item_description`, `item_type`,
       `quantity`, and `price` (required, same shape as a line), plus `modifier_groups` (nested,
-      default `[]`) and `additional_info`. Fire stores up to two levels of modifiers: a modifier inside
-      another modifier is stored, a third level is not. A combo is sent with the price on the line, or
-      with the container at 0 and the price on the components. The component's `quantity` is already
-      the total one (for 2 combos with 1 drink each, `"2"`).
+      default `[]`) and `additional_info`. Fire stores **up to two levels**: the line's modifiers and
+      the modifiers of those modifiers. A third level is not rejected: Fire cuts it, does not store it
+      or add it to the totals, and lists it in `warnings`
+      (`"order_lines[].modifier_groups[].selected_modifiers[].modifier_groups[].selected_modifiers[].modifier_groups"`).
+      A combo is sent with the price on the line, or with the container at 0 and the price on the
+      components. The component's `quantity` is already the total one (for 2 combos with 1 drink
+      each, `"2"`).
     </ParamField>
     <ParamField body="comment" type="string">Line comment.</ParamField>
     <ParamField body="additional_info" type="object | null">Product codes and data. Fire stores these keys: `code` (line only), `externalCode` (`external_code` is also accepted), `ncm`, `benefit_code` (links the line to a coupon in `metadata.benefits`) and, in Brazil, `fiscal` (the product's fiscal classification block: `ncm`, `cfop`, `csosn`, `cest`, `vTotTrib`). Other keys are not stored.</ParamField>
@@ -350,12 +370,15 @@ line total            = gross_price × quantity                (Fire calculates 
 ### Payments
 
 <ParamField body="payment_methods" type="object[]" required>
-  Order payments. At least one.
+  Order payments. At least one. The shape validation does not require it, but without payments the
+  order is rejected with `400` `VALIDATION_ERROR` (`At least one payment method is required`).
   <Expandable title="payment_methods[]">
     <ParamField body="method" type="string" required>Payment method: the account's method code, uppercase (`CASH`, `CREDIT`, `DEBIT`, `DIGITAL`, `IFOOD`…). Methods and their processors are in [Payment methods configuration (v2)](/en/api-reference/payment-methods-config-v2).</ParamField>
     <ParamField body="total" type="string" required>Amount of the sale this payment covers, as text (not the cash handed over: that goes in `details.customer_cash_amount`, and the change in `details.change_amount`). This is the amount the [payments rule](#the-seven-rules) adds. Example: `"64.90"`.</ParamField>
-    <ParamField body="details" type="object" required>
-      Transaction details.
+    <ParamField body="details" type="object | null">
+      Transaction details. **Recommended: send it always.** Without it, or as `null`, the payment is
+      stored with `method` as the processor and the other data empty. That payment is not
+      `APPROVED`: the order stays open, waiting to be charged.
       <Expandable title="details">
         <ParamField body="transaction_status" type="string" required>`APPROVED` or `PENDING`. A `PENDING` payment leaves the order open, waiting to be charged.</ParamField>
         <ParamField body="transaction_id" type="string" required>Transaction id.</ParamField>
@@ -408,7 +431,6 @@ line total            = gross_price × quantity                (Fire calculates 
     <ParamField body="description" type="string">Display text, up to 500 characters.</ParamField>
     <ParamField body="type" type="string" required>`FIXED` or `PERCENTAGE`.</ParamField>
     <ParamField body="percentage" type="string">With `PERCENTAGE`, the percentage (`"10"` = 10 %). Informative: the amount is `total`.</ParamField>
-    <ParamField body="currency_code" type="string">Currency; the order's if missing.</ParamField>
     <ParamField body="total" type="string" required>Discount amount **without tax**. Example: `"20.00"`.</ParamField>
     <ParamField body="taxes_value" type="string" required>The discount's tax: the tax that stops being charged. Example: `"3.80"`. In Brazil, `"0"`.</ParamField>
     <ParamField body="total_with_taxes" type="string" required>`total + taxes_value`. Example: `"23.80"`.</ParamField>
@@ -421,7 +443,6 @@ line total            = gross_price × quantity                (Fire calculates 
   `payments.shippingCost[]`. Never negative: a coupon that covers shipping is sent as shipping `0`.
   <Expandable title="shipping_cost[]">
     <ParamField body="description" type="string">Display text, up to 500 characters.</ParamField>
-    <ParamField body="currency_code" type="string">Currency; the order's if missing.</ParamField>
     <ParamField body="subtotal_before_taxes" type="string" required>Shipping without tax. Example: `"10.00"`.</ParamField>
     <ParamField body="taxes_value" type="string">Shipping tax. Default `"0"`.</ParamField>
     <ParamField body="total" type="string" required>Shipping charged. Example: `"10.00"`.</ParamField>
@@ -442,7 +463,6 @@ line total            = gross_price × quantity                (Fire calculates 
     <ParamField body="code" type="string">Charge code, e.g. `IGTF`; for a `DONATION`, the institution's tax ID. If you send it, it wins over the one in the channel settings.</ParamField>
     <ParamField body="rate" type="number | string">Rate as a fraction: `0.03` or `"0.03"` (3%). As text, up to 12 characters. Events carry it as text.</ParamField>
     <ParamField body="description" type="string">Display text, e.g. `IGTF 3%`.</ParamField>
-    <ParamField body="currency_code" type="string">Charge currency. It must be the order's; if missing, the order's is used.</ParamField>
     <ParamField body="total" type="string" required>Amount in decimals, as text: `"0.30"`.</ParamField>
   </Expandable>
   If there are `PAYMENT_TAX` charges and the payments declare `metadata.payment_tax`, both amounts
@@ -452,8 +472,10 @@ line total            = gross_price × quantity                (Fire calculates 
 ## Fields no longer used
 
 These fields were part of the previous format and are no longer part of the contract. If you keep
-sending them, **Fire does not reject the order**: it ignores them and lists them in the response's
-`warnings`, with their path, so you know what to remove.
+sending them, **Fire does not reject the order**: it accepts them, does not store them, and lists
+them in the response's `data.warnings`, so you know what to remove. The path uses `[]` instead of
+the index (`"order_lines[].hash"`), and each path appears once even if the field comes in several
+lines or payments.
 
 | Field | What to use instead |
 |---|---|
@@ -462,7 +484,7 @@ sending them, **Fire does not reject the order**: it ignores them and lists them
 | `billing_uid` | — |
 | `status`, `payment_status` | `payment_methods[].details.transaction_status` (see [Order](#order)) |
 | `account_uid` | Your credential: the account comes from it |
-| `customer_uid`, `anonymous_customer_uid` inside the body | `customer.uid` |
+| `customer_uid`, `anonymous_customer_uid` inside the body | The customer headers or `customer.uid` |
 | `orderId` | `order_code` |
 | `station_uid`, `device_uid` | `device.uid` |
 | `channel_uid` | `channel.uid` |
@@ -470,20 +492,29 @@ sending them, **Fire does not reject the order**: it ignores them and lists them
 | `order_lines[].hash` | — (Fire generates its own) |
 | `order_lines[].vendor_uid`, `order_lines[].store_uid` | `store.vendor_uid`, `store.uid` |
 | `order_lines[].fulfillment` | `channel.code` and `fulfillment.method` |
-| `price.unit_price[].metadata` | — |
+| `price.unit_price[].metadata`, in lines and modifiers | — |
 | `payment_methods[].uid` | — (Fire generates its own; your id goes in `metadata.external_payment_method_id`) |
 | `payment_methods[].currency_code`, `details.currency_code` | The order's currency. The tendered currency goes in `metadata.tendered_currency` |
 | `details.total_bill` | `payment_methods[].total` |
 | `details.card.media` | — |
+| `discounts[].currency_code`, `shipping_cost[].currency_code`, `extra_charges[].currency_code` | — (the currency is the order's) |
 | `customer.address` | `billing.address` |
 | `customer.metadata` | `billing.additional_info` |
 | `operator.session.start_timestamp`, `operator.session.end_timestamp` | — (`operator.session.uid` is enough) |
 | `metadata.pos` | `device` and `operator` |
-| `metadata.initiatedAt`, `metadata.clisitefInfo`, `metadata.promotionalNotification`, and any other `metadata` key not listed in [Metadata](#metadata) | — |
+| `metadata.initiatedAt` or `initiated_at`, `metadata.clisitefInfo` or `clisitef_info`, `metadata.promotionalNotification` or `promotional_notification`, `metadata.close_cashea_info` | — |
 
-Two things are always rejected, because they hide a money error: an amount that is not a decimal or
-has more than 4 decimals, and a quantity that is not a positive integer (see
-[Amount format](#amount-format)).
+A key that is not in the contract or in this table is dropped without a warning: it is not stored and
+does not appear in `warnings`. On `/api/v2/pos/orders`, the root `vendor_uid` is not stored either,
+but if it arrives it must be the vendor of the shift's store; otherwise, `403`
+`STORE_VENDOR_MISMATCH`.
+
+These stay in the contract and don't appear in `warnings`: the root `store_uid`,
+`details.reference_number`, the free payment metadata, the currency of each price (`Points`
+included), `modifier_groups[].operation`, and the `COMBO`, `MODIFIER`, and `PACKAGING` types.
+
+By shape, Fire rejects a price that is not numeric text. An amount with more than 4 decimals and a
+quantity with decimals are not rejected (see [Amount format](#amount-format)).
 
 ## Discounts
 
@@ -1070,9 +1101,10 @@ Two account settings change how the amounts look:
       (`FLAG`) or accepted (`ACCEPT`) the sale.
     </ResponseField>
     <ResponseField name="warnings" type="string[]">
-      The fields you sent that Fire ignored, each with its path in the body (e.g.
-      `"order_lines[0].hash"`). Empty when nothing was ignored. See
-      [Fields no longer used](#fields-no-longer-used).
+      What you sent and Fire did not store, each with its path in the body and `[]` instead of the
+      index (e.g. `"order_lines[].hash"`), without repeats: the
+      [fields no longer used](#fields-no-longer-used) and the third-level modifiers Fire cut. Always
+      present in the `201`; empty when there was nothing. Not present in the `409`.
     </ResponseField>
   </Expandable>
 </ResponseField>
@@ -1081,12 +1113,12 @@ Two account settings change how the amounts look:
 
 | HTTP | `error` / `code` | When |
 |---|---|---|
-| `400` | `VALIDATION_ERROR` | A required field is missing, an amount is not a decimal or has more than 4 decimals, a quantity is not a positive integer, or the body can't be read (`details[]` details each problem; the [Inject order](/en/api-reference/orders) body also lands here). On `/api/v2/external/orders`, also when no customer id arrives or both customer headers arrive |
+| `400` | `VALIDATION_ERROR` | A required field is missing or has another type, a price is not numeric text, `order_code` is missing or `""`, there are no payments, the order has no currency, a quantity rounds to 0, or the body can't be read. Shape errors carry `details[]`, one entry per problem; the [Inject order](/en/api-reference/orders) body also lands here. On `/api/v2/external/orders`, also when no customer id arrives or both customer headers arrive. On `/api/v2/pos/orders`, with `code: STORE_CODE_REQUIRED` when `store.code` is missing |
 | `400` | `BUSINESS_ERROR` | Store inactive or business day closed |
 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_INVARIANT_VIOLATION` | The order breaks [one of the seven rules](#the-seven-rules) or another validation rule enabled for your vendor (including [`PRODUCT_TYPE_MISMATCH`](/en/api-reference/inject-order-partners#rejection-by-validation-rules)) in strict mode |
 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_POLICY_REJECTED` | A rule of your account's [injection policy](#injection-policies) rejected the sale |
 | `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | Only with [numbering at injection](/en/api-reference/inject-order-partners#fiscal-numbering-at-injection) and the `REFUND` policy: the order was not created |
-| `404` | `NOT_FOUND` | The store doesn't exist |
+| `404` | `NOT_FOUND` | The store doesn't exist, or `store`, `store.code`, or `store.vendor_uid` is missing |
 | `401` | `UNAUTHORIZED` | Invalid, expired, or revoked API key. On `/api/v2/pos/orders`: expired shift token or closed shift |
 | `403` | `FORBIDDEN` | API key without the `orders:write` scope or not bound to a vendor. On `/api/v2/pos/orders`: `STORE_CODE_MISMATCH` or `STORE_VENDOR_MISMATCH` |
 | `409` | `CONFLICT` / `DUPLICATE_ORDER` | The order already existed for your vendor. `data` carries the existing order's `id`, `externalOrderId`, and `status` |
@@ -1097,8 +1129,9 @@ rule problem and a policy problem gets the rule's `400` first. The duplicate che
 order is stored, after the rules and the policy: resending an `order_code` that already exists, with
 a body that now breaks a rule in strict mode, gets that `400`, not the `409`.
 
-In a `VALIDATION_ERROR`, `message` is a fixed text (`"Datos de entrada inválidos"`) whatever your
-language: read `error` and `details[]`, not `message`.
+In a `VALIDATION_ERROR` with `details[]`, `message` is a fixed text (`"Datos de entrada inválidos"`)
+whatever your language: read `error` and `details[]`, not `message`. Without `details[]`
+(`order_code` missing, no currency), `message` says what is missing.
 
 ### When to retry
 
@@ -1236,7 +1269,7 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-10-27T01:08:00.405Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": ["vendor_uid", "status", "order_lines[0].hash", "payment_methods[0].uid"]
+    "warnings": ["status", "vendor_uid", "order_lines[].hash", "payment_methods[].uid"]
   }
 }
 ```
