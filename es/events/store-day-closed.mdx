@@ -27,8 +27,8 @@ Fire emite `store.business_day_closed` una vez por snapshot `(storeId, businessD
 | | |
 |---|---|
 | Cobertura | **Universal** — todos los países. Sin gating por país. |
-| Llave de idempotencia | `data.businessDayId` — ver [Idempotencia de tu lado](/es/events/delivery#idempotencia-de-tu-lado) |
-| Dispara más de una vez | No, salvo reintento. Un snapshot por (storeId, fecha). |
+| Llave de idempotencia | `data.businessDayId` + `event.emittedAt` — ver [Idempotencia de tu lado](/es/events/delivery#idempotencia-de-tu-lado) |
+| Dispara más de una vez | Sí, cuando el cierre se rehace: una emisión nueva por cada vez, con el mismo `businessDayId`. Ver [Cuando el cierre se rehace](#cuando-el-cierre-se-rehace). Si no, solo por reintento. |
 | Origen | Pipeline cron (v1). El cierre manual aún no emite. |
 | Latencia vs cierre real | Síncrono — el evento se encola apenas `saveSnapshot()` retorna. |
 
@@ -76,7 +76,7 @@ Un payload **thin**: identidad (`businessDayId`, `businessDayDate`, `timezone`, 
 ### Identidad y temporal
 
 <ResponseField name="businessDayId" type="string">
-  UUID del snapshot de día de negocio persistido en la base de Fire. También aparece como `_meta.triggerEntityId`. Usalo como llave de idempotencia de tu lado — los reenvíos del mismo cierre comparten el mismo `businessDayId` — y para cruzarlo con el `businessDayId` que devuelve [Cierre de día](/es/api-reference/business-day-close).
+  UUID del snapshot de día de negocio persistido en la base de Fire. También aparece como `_meta.triggerEntityId`. Usalo como llave de idempotencia de tu lado — los reenvíos del mismo cierre comparten el mismo `businessDayId`, y un [cierre rehecho](#cuando-el-cierre-se-rehace) también lo conserva — y para cruzarlo con el `businessDayId` que devuelve [Cierre de día](/es/api-reference/business-day-close).
 </ResponseField>
 <ResponseField name="businessDayDate" type="string">
   Fecha calendario que representa el cierre, en la timezone de la tienda (ej. `"2026-03-31"`). **No** la fecha UTC en que disparó el evento.
@@ -127,40 +127,70 @@ Un payload **thin**: identidad (`businessDayId`, `businessDayDate`, `timezone`, 
   </Expandable>
 </ResponseField>
 
+## Cuando el cierre se rehace
+
+Un cierre de día se puede corregir después de emitido. Si se cancela una venta de un día que ya cerró, un usuario rehace el cierre de ese día desde el backoffice: ver [Corregir días cerrados](/es/manuals/backoffice/closed-day-correction). Cada vez que un cierre se rehace, Fire vuelve a emitir `store.business_day_closed` **una vez** para ese día.
+
+| Campo | En el cierre rehecho |
+|---|---|
+| `data.businessDayId` | **El mismo** del primer cierre |
+| `data.businessDayDate`, `data.store` | Los mismos |
+| `data.openedAt`, `data.closedAt`, `data.closedBy` | Los del cierre original. No dicen cuándo ni quién lo rehízo |
+| `event.emittedAt` | **Nuevo**: el momento de esta emisión |
+| Números del día | Corregidos: las ventas, los canales, los medios de pago y las canceladas ya descuentan las ventas canceladas después del cierre. El cuadre de caja no cambia |
+
+Lo que tiene que hacer tu sistema:
+
+- **Reemplaza el cierre que ya tenías; no lo sumes.** El evento no trae una diferencia: anuncia que los números de ese día son otros. Si lo sumas al cierre anterior, el día queda contado dos veces.
+- **Vuelve a leer el día.** Los números no viajan en este evento. Llama otra vez a [Cierre de día](/es/api-reference/business-day-close) con `store.code` y `businessDayDate`, y guarda la respuesta encima de la que tenías para ese `businessDayId`.
+- **No descartes por `businessDayId` solo.** Un cierre rehecho llega con un `businessDayId` que ya viste; si lo tratas como duplicado, te quedas con los números viejos. Deduplica con `data.businessDayId` + `event.emittedAt`: un reencolado automático conserva `event.emittedAt`, un cierre rehecho trae uno nuevo.
+- **Quédate con la emisión más reciente.** Un día se puede rehacer más de una vez. Si dos emisiones del mismo `businessDayId` te llegan desordenadas, vale la de `event.emittedAt` mayor.
+
+El payload no trae un campo que marque "rehecho": lo reconoces porque ya tenías ese `businessDayId` con un `event.emittedAt` anterior. El aviso de un cierre rehecho también se puede reenviar a mano desde el backoffice; llega igual y se trata igual.
+
+Cancelar la venta no emite este evento. Emite [`order.cancelled`](/es/events/order-cancelled) de esa orden, como cualquier cancelación; el cierre corregido llega después, cuando alguien rehace el cierre.
+
 ## Ejemplo de handler
 
 ```js
-async function onStoreDayClosed(data) {
+async function onStoreDayClosed(event, data) {
   const { businessDayId, businessDayDate, timezone, store, closedBy } = data;
 
-  // 1. Idempotencia — saltar si ya procesamos este cierre
+  // 1. Idempotencia — saltar la misma emisión (un reencolado conserva event.emittedAt)
+  //    o una más vieja que la que ya tenemos. Un cierre rehecho trae emittedAt nuevo y pasa.
   const existing = await db.dayCloses.findUnique({ where: { businessDayId } });
-  if (existing) return;
+  if (existing && existing.emittedAt >= event.emittedAt) return;
 
-  // 2. Registrar el cierre (lean — identidad + ref de tienda)
-  await db.dayCloses.create({
-    data: {
-      businessDayId,
-      businessDayDate,
-      timezone,
-      storeExternalId: store.externalId,
-      storeCode: store.code,
-      countryCode: store.countryCode,
-      currencyCode: store.currencyCode,
-      closedByName: closedBy.name,
-      closedByType: closedBy.type,
-    },
+  // 2. Registrar el cierre, o REEMPLAZAR el que ya teníamos si el día se rehízo
+  const close = {
+    businessDayDate,
+    timezone,
+    storeExternalId: store.externalId,
+    storeCode: store.code,
+    countryCode: store.countryCode,
+    currencyCode: store.currencyCode,
+    closedByName: closedBy.name,
+    closedByType: closedBy.type,
+    emittedAt: event.emittedAt,
+  };
+  await db.dayCloses.upsert({
+    where: { businessDayId },
+    create: { businessDayId, ...close },
+    update: close,
   });
 
-  // 3. ¿Necesitas los cobros y la caja del día? NO están en este evento:
+  // 3. Los cobros y la caja del día NO están en este evento. Léelos en cada emisión
+  //    y guárdalos encima de los anteriores: nunca los sumes.
   //    GET /api/v2/external/stores/{store.code}/business-days/{businessDayDate}
   // const day = await fire.get(`/api/v2/external/stores/${store.code}/business-days/${businessDayDate}`);
+  // await db.dayFigures.upsert({ where: { businessDayId }, create: { businessDayId, ...day }, update: day });
 }
 ```
 
 ## Errores comunes
 
 - **Las métricas del día NO están en este evento.** `sales`, `metrics`, `byChannel`, `byPaymentMethod`, `forceClosedOrders`, `closureStats`, `cancelledOrders` y `metadata` ya no viajan inline. Los cobros por medio y la caja están en [Cierre de día](/es/api-reference/business-day-close); el resto de los agregados no se expone por API.
+- **Un cierre rehecho llega con el mismo `businessDayId`.** Si deduplicas solo por ese campo, descartas la corrección; si sumas, duplicas el día. Reemplaza: ver [Cuando el cierre se rehace](#cuando-el-cierre-se-rehace).
 - **`snapshotId` se renombró a `businessDayId`.** Si parseabas `data.snapshotId`, cambia a `data.businessDayId` (mismo valor — el id de la fila del snapshot).
 - **`closedBy.uid` puede ser el nil UUID `"00000000-0000-0000-0000-000000000000"`** — en cierres system donde la cuenta no configuró un system user. Detecta cierres system con `closedBy.type === "system"`, no parseando el `uid`.
 - **`businessDayDate` es la fecha calendario de la tienda, no UTC.** Interprétala con `timezone`.

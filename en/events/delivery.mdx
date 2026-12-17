@@ -77,13 +77,15 @@ The same fact can reach you more than once, so **your endpoint must be idempoten
 | Other order events | `data.orderId` + `event.type` + `event.emittedAt` |
 | `order.status_updated` | `data.orderId` + `data.source` + the lane's change (`kitchen.status`, `lifecycle.event` + `lifecycle.revision`, or `fiscal.sequence`) — see [the event page](/en/events/order-status-updated) |
 | `store.updated` | `data.publication.id` |
-| `store.business_day_closed` | `data.businessDayId` |
+| `store.business_day_closed` | `data.businessDayId` + `event.emittedAt` (a redone close arrives with the same `businessDayId`: replace the one you had; see [the event page](/en/events/store-day-closed#when-a-close-is-redone)) |
 | `store.register_closed` | `data.registerSessionId` |
 | `store.register_close_corrected` | `data.correction.id` (a close can be corrected more than once; order by `data.correction.sequence`) |
 | `menu.updated` | `data.groupId` + `data.menuSyncId` |
 | `product.updated` | `data.groupId` + `data.changes` + `data.targets[0].store.uid` (it carries absolute values: applying it twice leaves the same result) |
 
-The order-event key covers **automatic re-queues**, which keep `event.emittedAt`. A **manual replay from the dead letter** arrives as a new event, with a new `event.emittedAt`, so your dedup lets it through: if you already processed that fact, decide based on the order's state in your system. The `order.status_updated`, `store.updated`, `store.business_day_closed`, `store.register_closed` and `store.register_close_corrected` keys come from `data` and do not change on a replay. For `order.status_updated` that means a manual replay of a notice you already processed **is discarded as a duplicate** — which is what you want, as long as you save the key only after processing the notice successfully: if the first attempt failed on your side, the replay must get through.
+The order-event key covers **automatic re-queues**, which keep `event.emittedAt`. A **manual replay from the dead letter** arrives as a new event, with a new `event.emittedAt`, so your dedup lets it through: if you already processed that fact, decide based on the order's state in your system. The `order.status_updated`, `store.updated`, `store.register_closed` and `store.register_close_corrected` keys come from `data` and do not change on a replay. For `order.status_updated` that means a manual replay of a notice you already processed **is discarded as a duplicate** — which is what you want, as long as you save the key only after processing the notice successfully: if the first attempt failed on your side, the replay must get through.
+
+The `store.business_day_closed` key includes `event.emittedAt` because a day close can be redone: the correction is a new emission with the same `data.businessDayId`, and with that field alone you would discard it. A manual replay gets through too, and does no harm: the close is **replaced**, not added.
 
 ```js
 const seen = new Map(); // Redis or DB in production
@@ -95,7 +97,7 @@ function statusKey(d) {
   return `${d.orderId}:fiscal:${d.fiscal.sequence}`;
 }
 
-const key = data.publication?.id ?? data.businessDayId ?? data.correction?.id ?? data.registerSessionId
+const key = data.publication?.id ?? (data.businessDayId && `${data.businessDayId}:${event.emittedAt}`) ?? data.correction?.id ?? data.registerSessionId
   ?? (event.type === "order.status_updated" ? statusKey(data)
       : `${data.orderId}:${event.type}:${event.emittedAt}`);
 if (seen.has(key)) return; // already handled
