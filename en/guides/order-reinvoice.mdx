@@ -1,0 +1,263 @@
+---
+title: "Reinvoicing"
+description: "Correct the customer data of a sale that was already invoiced: a full credit note and a new invoice on the same order. What the fiscal gateway receives and what arrives in the events."
+---
+
+A sale that was already invoiced needs different customer data: another document, another name or legal name, another email. **Reinvoicing** issues a full credit note for the current invoice and, once the authority authorizes it, a new invoice with the corrected customer.
+
+**The sale is not cancelled.** The order stays `COMPLETED`, does not go back to the kitchen, there is no refund, and it counts once. Products, payments, totals, date and device are those of the original sale.
+
+<Info>
+  **There are no new events or operations.** The credit note goes out with the usual `CANCEL` and [`order.cancelled`](/en/events/order-cancelled); the new invoice, with the usual `INVOICE` and [`order.completed`](/en/events/order-completed). The only new thing is the [`reinvoice`](#the-reinvoice-block) block, which says this is a reinvoice.
+</Info>
+
+## The flow
+
+Four messages, in this order. All four carry the **same `orderId`** and the **same `orderCode`**: the order's.
+
+```mermaid
+sequenceDiagram
+    participant F as FIREPOS
+    participant G as Fiscal gateway
+    participant E as Fiscal issuer
+    F->>G: 1. CANCEL + reinvoice (previous customer)
+    G-->>F: credit note number
+    F->>E: 2. order.cancelled + reinvoice (previous customer)
+    E-->>F: callback: credit note authorized
+    F->>G: 3. INVOICE + reinvoice (new customer)
+    G-->>F: new invoice number
+    F->>E: 4. order.completed + reinvoice (new customer)
+    E-->>F: callback: invoice authorized
+    Note over F: order.invoiced
+```
+
+| # | Message | To | Customer it carries | Document |
+|---|---|---|---|---|
+| 1 | `CANCEL` | [Fiscal gateway](/en/fiscal-providers/contract) | The previous one | Reserves the credit note number |
+| 2 | [`order.cancelled`](/en/events/order-cancelled) | The account's fiscal integration | The previous one | Credit note |
+| 3 | `INVOICE` | [Fiscal gateway](/en/fiscal-providers/contract) | The new one | Reserves the new invoice number |
+| 4 | [`order.completed`](/en/events/order-completed) | The account's fiscal integration | The new one | New invoice |
+
+- **It is sequential.** FIREPOS requests the new invoice (steps 3 and 4) only after the authority authorized the credit note.
+- **Without a fiscal gateway**, steps 1 and 3 do not exist: both events go out with `fiscalRepresentation: null` and the issuer numbers. The `reinvoice` block travels in both events all the same.
+- **Only the fiscal integration receives the two events.** The account's other consumers of `order.cancelled` and `order.completed` (kitchen, channels, reports) receive nothing: for them the sale did not change.
+- **When the new invoice is authorized, [`order.invoiced`](/en/events/order-invoiced) fires**, as in any sale, with the new customer and document. **[`order.reversed`](/en/events/order-reversed) does not fire.**
+
+## The `reinvoice` block
+
+Two fields, the same in all four messages:
+
+```json
+{
+  "reinvoice": {
+    "reason": "CUSTOMER_DATA_CHANGE",
+    "replaces": { "documentNumber": "001-055-000001198" }
+  }
+}
+```
+
+<ResponseField name="reinvoice.reason" type="string">
+  Why the order is reinvoiced. See [Reasons](#reasons-reason).
+</ResponseField>
+
+<ResponseField name="reinvoice.replaces.documentNumber" type="string">
+  Number of the invoice that is voided and replaced. It is the same in the credit note and in the new invoice.
+</ResponseField>
+
+The block **carries no customer data**: it travels whole in `client`, as always. The previous customer in the credit note and the new one in the invoice. It does not say which step it is either: the operation (`CANCEL` or `INVOICE`) and the event (`order.cancelled` or `order.completed`) already do.
+
+| Where it travels | In a reinvoice | In a normal sale or cancellation |
+|---|---|---|
+| Events `order.cancelled` and `order.completed`: `data.reinvoice` | The block | **`null`** (the key is always there) |
+| Fiscal gateway, `CANCEL` and `INVOICE`: `reinvoice` at the root of the body | The block | **Absent** (the body is identical to today's) |
+
+Branch on value in the events and on presence in the gateway:
+
+```js
+if (data.reinvoice) {
+  // reinvoice: data.reinvoice.replaces.documentNumber is the replaced invoice
+}
+```
+
+## Reasons (`reason`)
+
+Every reason is documented in this table before it is used.
+
+| `reason` | When it is used | What changes between the voided invoice and the new one |
+|---|---|---|
+| `CUSTOMER_DATA_CHANGE` | The customer asked to correct their fiscal data | Only the customer: document, name or legal name, and contact data. Products, payments and totals are the same |
+
+## What both sides look like
+
+The examples use sample data and summarize the fields that do not change. The highlighted lines are what tells a reinvoice apart from a normal sale or cancellation.
+
+### Credit note: steps 1 and 2
+
+<Columns cols={2}>
+  <div style={{minWidth: 0}}>
+    **Fiscal gateway: `CANCEL`**
+
+    ```json {12-15}
+    {
+      "country": "EC",
+      "operation": "CANCEL",
+      "businessDayDate": "2026-12-16",
+      "createdAt": "2026-12-16T17:41:00.000Z",
+      "orderCode": "A7F3-2291",
+      "store": { "code": "T001", "storeFiscalConfig": { /* … */ } },
+      "device": { "uid": "E319813889EC65D1" },
+      "client": { "govIdType": "CI", "govIdNumber": "1102071809", "name": "Maria Torre" },
+      "totals": [ /* … */ ],
+      "metadata": {},
+      "reinvoice": {
+        "reason": "CUSTOMER_DATA_CHANGE",
+        "replaces": { "documentNumber": "001-055-000001198" }
+      }
+    }
+    ```
+
+    It responds with credit note `001-056-000000210`.
+  </div>
+  <div style={{minWidth: 0}}>
+    **Event: `order.cancelled`**
+
+    ```json {13-14,17-20}
+    {
+      "event": { "id": "…", "type": "order.cancelled", "emittedAt": "…", "createdAt": "…" },
+      "data": {
+        "orderId": "6820289e-7e8f-4b12-8974-3106e776a2ff",
+        "orderCode": "A7F3-2291",
+        "status": "CANCELLED",
+        "paymentStatus": "SUCCEEDED",
+        /* store, device, payments, orderLines: those of the original sale */
+        "client": { "govIdType": "CI", "govIdNumber": "1102071809", "name": "Maria Torre" },
+        "fiscalRepresentation": { "documentType": "CREDIT_NOTE", "documentNumber": "001-056-000000210" /* … */ },
+        "cancellation": {
+          "cancellationId": "…",
+          "cancellationReason": "CUSTOMER_DATA_CHANGE",
+          "cancellationSource": "REINVOICE",
+          "fiscal": { /* the invoice being voided */ }
+        },
+        "reinvoice": {
+          "reason": "CUSTOMER_DATA_CHANGE",
+          "replaces": { "documentNumber": "001-055-000001198" }
+        }
+      },
+      "_meta": { "executionId": "…", "flowId": "…", "attempt": "1" }
+    }
+    ```
+
+    The issuer responds with its `cancelled` callback and the credit note.
+  </div>
+</Columns>
+
+The event carries `status: "CANCELLED"` because it is the same `order.cancelled` as a cancellation. **The order is not cancelled**: a non-null `data.reinvoice` is the signal that it stays alive and that the new invoice comes next.
+
+### New invoice: steps 3 and 4
+
+<Columns cols={2}>
+  <div style={{minWidth: 0}}>
+    **Fiscal gateway: `INVOICE`**
+
+    ```json {9,12-15}
+    {
+      "country": "EC",
+      "operation": "INVOICE",
+      "businessDayDate": "2026-12-16",
+      "createdAt": "2026-12-16T17:41:00.000Z",
+      "orderCode": "A7F3-2291",
+      "store": { "code": "T001", "storeFiscalConfig": { /* … */ } },
+      "device": { "uid": "E319813889EC65D1" },
+      "client": { "govIdType": "CI", "govIdNumber": "1102071808", "name": "María José Torres" },
+      "totals": [ /* … */ ],
+      "metadata": {},
+      "reinvoice": {
+        "reason": "CUSTOMER_DATA_CHANGE",
+        "replaces": { "documentNumber": "001-055-000001198" }
+      }
+    }
+    ```
+
+    It responds with the new invoice `001-055-000001240`.
+  </div>
+  <div style={{minWidth: 0}}>
+    **Event: `order.completed`**
+
+    ```json {9,11-14}
+    {
+      "event": { "id": "…", "type": "order.completed", "emittedAt": "…", "createdAt": "…" },
+      "data": {
+        "orderId": "6820289e-7e8f-4b12-8974-3106e776a2ff",
+        "orderCode": "A7F3-2291",
+        "status": "COMPLETED",
+        "paymentStatus": "SUCCEEDED",
+        /* store, device, payments, orderLines: those of the original sale */
+        "client": { "govIdType": "CI", "govIdNumber": "1102071808", "name": "María José Torres" },
+        "fiscalRepresentation": { "documentType": "SALE_INVOICE", "documentNumber": "001-055-000001240" /* … */ },
+        "reinvoice": {
+          "reason": "CUSTOMER_DATA_CHANGE",
+          "replaces": { "documentNumber": "001-055-000001198" }
+        }
+      },
+      "_meta": { "executionId": "…", "flowId": "…", "attempt": "1" }
+    }
+    ```
+
+    The issuer responds with its `authorized` callback and the invoice. Then `order.invoiced` fires.
+  </div>
+</Columns>
+
+`businessDayDate`, `createdAt` and `device` are those of the original sale in all four messages: it is the same sale and the same point of issue.
+
+## Rules for the fiscal provider and the issuer
+
+Reinvoicing is enabled on an account once its fiscal provider and its issuer follow these rules.
+
+1. **`CANCEL` voids the order's current invoice.** The current invoice is the last one not voided. An invoice has at most one credit note, so the idempotency of `CANCEL` is per invoice it voids, not only per `orderCode`. Example: the order had invoice `…1198`, it was reinvoiced and now has `…1240`. A later `CANCEL` voids `…1240` and returns another credit note; it does not return the one for `…1198`.
+2. **`INVOICE` with `reinvoice.replaces` is a new invoice.** It replaces the one named by `replaces.documentNumber`; it is not a duplicate of the first and gets a new number. Its idempotency includes `replaces.documentNumber`: repeating the same request returns the same number.
+3. **Issuance.** An `order.completed` with `reinvoice` is issued even if the order already has a credit note.
+4. **Cancellation.** An `order.cancelled` with `reinvoice` issues the credit note and **does not close the order**: the `order.completed` of rule 3 comes next. An `order.cancelled` with `reinvoice: null` is a usual cancellation.
+5. **Compatibility.** `"reinvoice": null`, or the field absent, changes nothing of what is done today.
+
+**Cancelling an order that was already reinvoiced** goes like any cancellation, without a `reinvoice` block. By rule 1, the current invoice is voided, which is the new one.
+
+<Note>
+  **If the account's flow builds the body from a template**, the issuer receives the block only if the template includes it. In the flows that issue and void fiscal documents, add the key with the variable in quotes, like the others: `"reinvoice": "{{trigger.data.reinvoice}}"`. In a normal sale it resolves to `null`.
+</Note>
+
+## If a document is rejected
+
+| What happened | How the order ends up | What arrives next |
+|---|---|---|
+| The authority rejects the credit note | With its original invoice still current and the customer unchanged. The reinvoice ends there | Nothing. The new invoice is not requested |
+| The authority rejects the new invoice | With the credit note authorized and the new invoice pending | Another `order.completed` with the same `reinvoice` block and the same reserved number, when it is retried |
+
+## Requesting a reinvoice
+
+It is requested from the FIREPOS Backoffice or through the API:
+
+<CardGroup cols={2}>
+  <Card title="Reinvoice order" icon="file-pen" href="/en/api-reference/reinvoice-order">
+    `POST`: requests the reinvoice with the corrected customer.
+  </Card>
+  <Card title="Get order reinvoices" icon="magnifying-glass" href="/en/api-reference/get-order-reinvoice">
+    `GET`: where it stands and which documents it produced.
+  </Card>
+</CardGroup>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Fiscal provider contract" icon="file-contract" href="/en/fiscal-providers/contract#3-7-reinvoicing">
+    The `reinvoice` field in the numbering request.
+  </Card>
+  <Card title="order.cancelled" icon="ban" href="/en/events/order-cancelled#data-reinvoice">
+    `data.reinvoice` in the credit note event.
+  </Card>
+  <Card title="order.completed" icon="receipt" href="/en/events/order-completed#data-reinvoice">
+    `data.reinvoice` in the new invoice event.
+  </Card>
+  <Card title="order.invoiced" icon="file-invoice" href="/en/events/order-invoiced">
+    Fires again when the new invoice is authorized.
+  </Card>
+</CardGroup>

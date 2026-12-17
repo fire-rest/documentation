@@ -325,6 +325,8 @@ cancellation issues a new document and needs the same data as the issuance.
 looking up the issuance with the same `orderCode` — which is its own idempotency key, already
 indexed.
 
+**It voids the current invoice.** The order's current invoice is the last one not voided. If the order was [reinvoiced](#3-7-reinvoicing), it is the new invoice, not the first one.
+
 ### 3.3 Fields
 
 | Field | Req. | What it is |
@@ -349,6 +351,7 @@ indexed.
 | `client.billingInformation.locationInfo` | no | **Recipient city and country**: `{ city, country }`, each `{ uid, code, name }` from the [cities catalog](/en/api-reference/list-cities). Present when the point of sale sends it, whether the point of sale or the injection requests the number. Never present for a final consumer |
 | `totals` | no | **What was charged**, with the tax breakdown. Amounts are **integers in a string, ×10,000** — the same scale as the order event. Percentages are NOT scaled. See [3.5](#3-5-client-and-totals-—-what-comes-from-the-sale) |
 | `metadata` | no | Key-value **of the sale**. Opaque |
+| `reinvoice` | no | Only in a [reinvoice](#3-7-reinvoicing), on `CANCEL` and `INVOICE`: `{ reason, replaces: { documentNumber } }`. In a normal sale or cancellation it is **not sent** |
 
 **Empty fields are omitted.** We never send `""`. An absent field means "not configured"; an
 empty string must not be read as a valid value.
@@ -830,6 +833,47 @@ vendor's configuration. The body then adds these blocks, in **the same shape as 
 - **The void** carries the same detail as the invoice.
 - Without the option, the body is exactly the same as always.
 
+### 3.7 Reinvoicing
+
+When an account corrects the customer data of a sale that was already invoiced, FIREPOS voids the
+current invoice with a credit note and requests a new invoice, on the **same order** and with the
+**same `orderCode`**. They are the two usual operations, `CANCEL` and then `INVOICE`, with one more
+field at the root of the body:
+
+```json
+"reinvoice": {
+  "reason": "CUSTOMER_DATA_CHANGE",
+  "replaces": { "documentNumber": "001-055-000001198" }
+}
+```
+
+| Field | What it is |
+|---|---|
+| `reinvoice.reason` | Why the order is reinvoiced. Reasons are published one by one in [Reinvoicing](/en/guides/order-reinvoice#reasons-reason) |
+| `reinvoice.replaces.documentNumber` | The `documentNumber` of the invoice that is voided and replaced. It is the same on the `CANCEL` and on the `INVOICE` |
+
+- **It is optional and additive.** It travels only in a reinvoice. In a normal sale or cancellation
+  the field is not sent and the body is identical to the usual one.
+- **It goes at the root of the body**, not inside `metadata`, on v1 and on v2.
+- **`client` travels whole, as always**: the previous customer on the `CANCEL` and the corrected one
+  on the `INVOICE`. The `reinvoice` block carries no customer data.
+- `businessDayDate`, `createdAt`, `device`, `totals` and the detail are those of the original sale.
+
+**The two rules the provider follows:**
+
+1. **`CANCEL` voids the order's current invoice**: the last one not voided. An invoice has at most
+   one credit note, so the idempotency of `CANCEL` is per invoice it voids. Example: the order had
+   invoice `…1198`, it was reinvoiced and now has `…1240`. A later `CANCEL` voids `…1240` and returns
+   another credit note; it does not return the one for `…1198`. This also holds for a `CANCEL`
+   without `reinvoice`: cancelling an order that was already reinvoiced voids the new invoice.
+2. **`INVOICE` with `reinvoice.replaces` is a new invoice**, replacing the one named by
+   `replaces.documentNumber`. It is not a duplicate of the first: it returns a new number. Repeating
+   the same request, with the same `replaces.documentNumber`, returns the same document with
+   `"reused": true`.
+
+FIREPOS requests the `INVOICE` only after the authority authorized the credit note. The full path,
+with the events the issuer receives, is in [Reinvoicing](/en/guides/order-reinvoice).
+
 ---
 
 ## 4. Idempotency
@@ -839,6 +883,10 @@ The key is **`country` + `orderCode` + `operation`**.
 Repeating that triple must return **the same document** with `"reused": true`, without consuming
 another sequential. It is the same key FIRE uses on its side, so a clash is detected at both ends
 at once.
+
+**On a reinvoiced order the triple is not enough**: the same order has more than one invoice and
+may have more than one credit note. `INVOICE` adds `reinvoice.replaces.documentNumber` to the key,
+and `CANCEL` is identified by the invoice it voids. See [3.7](#3-7-reinvoicing).
 
 ---
 
