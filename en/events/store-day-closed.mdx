@@ -27,8 +27,8 @@ Fire emits `store.business_day_closed` once per `(storeId, businessDayDate)` sna
 | | |
 |---|---|
 | Coverage | **Universal** — all countries. No country gating. |
-| Idempotency key | `data.businessDayId` — see [Idempotency on your side](/en/events/delivery#idempotency-on-your-side) |
-| Fires more than once | No, unless retried. One snapshot per (storeId, date). |
+| Idempotency key | `data.businessDayId` + `event.emittedAt` — see [Idempotency on your side](/en/events/delivery#idempotency-on-your-side) |
+| Fires more than once | Yes, when the close is redone: one new emission each time, with the same `businessDayId`. See [When a close is redone](#when-a-close-is-redone). Otherwise only on retry. |
 | Source | Cron pipeline (v1). Manual close path is not yet emitting. |
 | Latency relative to actual close | Synchronous — the event is enqueued immediately after `saveSnapshot()` returns. |
 
@@ -76,7 +76,7 @@ A **thin** payload: identity (`businessDayId`, `businessDayDate`, `timezone`, `s
 ### Identity & temporal
 
 <ResponseField name="businessDayId" type="string">
-  UUID of the persisted business-day snapshot in Fire's database. Also surfaced as `_meta.triggerEntityId`. Use it as the idempotency key on your side — re-deliveries of the same close share the same `businessDayId` — and to match it against the `businessDayId` that [Business day close](/en/api-reference/business-day-close) returns.
+  UUID of the persisted business-day snapshot in Fire's database. Also surfaced as `_meta.triggerEntityId`. Use it as the idempotency key on your side — re-deliveries of the same close share the same `businessDayId`, and a [redone close](#when-a-close-is-redone) keeps it too — and to match it against the `businessDayId` that [Business day close](/en/api-reference/business-day-close) returns.
 </ResponseField>
 <ResponseField name="businessDayDate" type="string">
   Calendar date the close represents, in the store's timezone (e.g. `"2026-03-31"`). **Not** the UTC date the event fired.
@@ -127,40 +127,70 @@ A **thin** payload: identity (`businessDayId`, `businessDayDate`, `timezone`, `s
   </Expandable>
 </ResponseField>
 
+## When a close is redone
+
+A day close can be corrected after it was emitted. If a sale from a day that already closed is cancelled, a user redoes that day's close from the backoffice: see [Correct closed days](/en/manuals/backoffice/closed-day-correction). Each time a close is redone, Fire emits `store.business_day_closed` again **once** for that day.
+
+| Field | In the redone close |
+|---|---|
+| `data.businessDayId` | **The same** as the first close |
+| `data.businessDayDate`, `data.store` | The same |
+| `data.openedAt`, `data.closedAt`, `data.closedBy` | Those of the original close. They do not say when or by whom it was redone |
+| `event.emittedAt` | **New**: the moment of this emission |
+| The day's figures | Corrected: sales, channels, payment methods and cancelled orders already deduct the sales cancelled after the close. The cash reconciliation does not change |
+
+What your system has to do:
+
+- **Replace the close you already had; do not add it.** The event does not carry a difference: it announces that the figures for that day are now different. If you add it to the previous close, the day is counted twice.
+- **Read the day again.** The figures do not travel in this event. Call [Business day close](/en/api-reference/business-day-close) again with `store.code` and `businessDayDate`, and store the response over the one you had for that `businessDayId`.
+- **Do not discard by `businessDayId` alone.** A redone close arrives with a `businessDayId` you have already seen; if you treat it as a duplicate, you keep the old figures. Deduplicate with `data.businessDayId` + `event.emittedAt`: an automatic re-queue keeps `event.emittedAt`, a redone close brings a new one.
+- **Keep the most recent emission.** A day can be redone more than once. If two emissions of the same `businessDayId` reach you out of order, the one with the greater `event.emittedAt` wins.
+
+The payload has no field that marks "redone": you recognize it because you already had that `businessDayId` with an earlier `event.emittedAt`. The notice of a redone close can also be resent by hand from the backoffice; it arrives the same way and is handled the same way.
+
+Cancelling the sale does not emit this event. It emits [`order.cancelled`](/en/events/order-cancelled) for that order, like any cancellation; the corrected close arrives later, when someone redoes the close.
+
 ## Handler example
 
 ```js
-async function onStoreDayClosed(data) {
+async function onStoreDayClosed(event, data) {
   const { businessDayId, businessDayDate, timezone, store, closedBy } = data;
 
-  // 1. Idempotency — skip if we already processed this close
+  // 1. Idempotency — skip the same emission (a re-queue keeps event.emittedAt)
+  //    or one older than what we already have. A redone close brings a new emittedAt and passes.
   const existing = await db.dayCloses.findUnique({ where: { businessDayId } });
-  if (existing) return;
+  if (existing && existing.emittedAt >= event.emittedAt) return;
 
-  // 2. Record the close (lean — identity + store ref)
-  await db.dayCloses.create({
-    data: {
-      businessDayId,
-      businessDayDate,
-      timezone,
-      storeExternalId: store.externalId,
-      storeCode: store.code,
-      countryCode: store.countryCode,
-      currencyCode: store.currencyCode,
-      closedByName: closedBy.name,
-      closedByType: closedBy.type,
-    },
+  // 2. Record the close, or REPLACE the one we already had if the day was redone
+  const close = {
+    businessDayDate,
+    timezone,
+    storeExternalId: store.externalId,
+    storeCode: store.code,
+    countryCode: store.countryCode,
+    currencyCode: store.currencyCode,
+    closedByName: closedBy.name,
+    closedByType: closedBy.type,
+    emittedAt: event.emittedAt,
+  };
+  await db.dayCloses.upsert({
+    where: { businessDayId },
+    create: { businessDayId, ...close },
+    update: close,
   });
 
-  // 3. Need the day's payments and cash count? They are NOT in this event:
+  // 3. The day's payments and cash count are NOT in this event. Read them on every
+  //    emission and store them over the previous ones: never add them up.
   //    GET /api/v2/external/stores/{store.code}/business-days/{businessDayDate}
   // const day = await fire.get(`/api/v2/external/stores/${store.code}/business-days/${businessDayDate}`);
+  // await db.dayFigures.upsert({ where: { businessDayId }, create: { businessDayId, ...day }, update: day });
 }
 ```
 
 ## Common pitfalls
 
 - **The day's metrics are NOT in this event.** `sales`, `metrics`, `byChannel`, `byPaymentMethod`, `forceClosedOrders`, `closureStats`, `cancelledOrders` and `metadata` no longer ship inline. Payments by method and the cash count are available from [Business day close](/en/api-reference/business-day-close); the other aggregates are not exposed through the API.
+- **A redone close arrives with the same `businessDayId`.** If you deduplicate by that field alone, you discard the correction; if you add, you double the day. Replace: see [When a close is redone](#when-a-close-is-redone).
 - **`snapshotId` was renamed to `businessDayId`.** If you parsed `data.snapshotId`, switch to `data.businessDayId` (same value — the snapshot row id).
 - **`closedBy.uid` may be the nil UUID `"00000000-0000-0000-0000-000000000000"`** — for system closes where the account hasn't configured a custom system user. Detect system closes via `closedBy.type === "system"`, not by parsing `uid`.
 - **`businessDayDate` is the store's calendar date, not UTC.** Interpret it with `timezone`.
