@@ -1,0 +1,196 @@
+---
+title: "Refacturar orden"
+api: "POST https://api.fire.rest/api/v1/fire/external/orders/{orderId}/reinvoice"
+description: "Pide la refacturación de una orden ya facturada: una nota de crédito completa por la factura vigente y una factura nueva con el cliente corregido. La venta no se cancela."
+authMethod: "bearer"
+---
+
+Corrige los datos del cliente de una venta que ya tiene factura autorizada. FIREPOS emite una nota de
+crédito completa por la factura vigente y, cuando el ente la autoriza, una factura nueva con el
+cliente que envías. La orden sigue `COMPLETED`: no cambian productos, pagos ni totales.
+
+El proceso es **asíncrono**. La respuesta `202` dice que la refacturación quedó pedida; termina cuando
+el ente autoriza la factura nueva. Para saber en qué va, usa
+[Consultar refacturación](/es/api-reference/get-order-reinvoice) o espera el
+[`order.invoiced`](/es/events/order-invoiced) de la factura nueva. El recorrido completo está en la
+guía [Refacturación](/es/guides/order-reinvoice).
+
+<Note>
+  **Para una orden abierta usa [Corregir orden](/es/api-reference/update-order).** Refacturar es para
+  una orden que ya se cobró y ya tiene factura autorizada.
+</Note>
+
+## Autenticación
+
+<ParamField header="x-api-key" type="string" required>
+  Tu API key de FIREPOS con scope `orders:write`. La key **debe ser vendor-scoped**: la orden debe
+  pertenecer al vendor de la key.
+</ParamField>
+
+## Headers
+
+<ParamField header="Idempotency-Key" type="string" required>
+  Un identificador único **por refacturación**, generado por ti. Si la respuesta no te llega y
+  reintentas con la misma clave y el mismo cuerpo, recibes el resultado original y no se crea otra
+  refacturación. La misma clave con otro cuerpo responde `409 IDEMPOTENCY_KEY_REUSED`. Sin el header,
+  `400 IDEMPOTENCY_KEY_REQUIRED`.
+</ParamField>
+
+## Path params
+
+<ParamField path="orderId" type="string" required>
+  Identificador de la orden en FIREPOS: el `orderId` de los eventos.
+</ParamField>
+
+## Cuerpo
+
+Solo `reason` y `client`. Cualquier otro campo en la raíz (`products`, `payments`, `totals`…)
+responde `400`: refacturar no cambia la venta.
+
+<ParamField body="reason" type="string" required>
+  Motivo de la refacturación. Hoy existe uno: `CUSTOMER_DATA_CHANGE`. Ver
+  [Motivos](/es/guides/order-reinvoice#motivos-reason).
+</ParamField>
+
+<ParamField body="client" type="object" required>
+  El cliente **completo** que debe llevar la factura nueva. Debe diferir del cliente vigente en al
+  menos un campo.
+
+  <Expandable title="client">
+    <ParamField body="documentType" type="string" required>
+      Tipo de documento: el `code` del
+      [catálogo de tipos de documento](/es/api-reference/fiscal-document-types) del país de la
+      tienda. No se acepta el tipo de consumidor final.
+    </ParamField>
+    <ParamField body="documentNumber" type="string" required>
+      Número de documento. Se valida con las reglas del catálogo para ese tipo: largo, patrón y
+      validador.
+    </ParamField>
+    <ParamField body="name" type="string" required>
+      Nombre o razón social.
+    </ParamField>
+    <ParamField body="email" type="string | null">
+      Correo electrónico.
+    </ParamField>
+    <ParamField body="phone" type="string | null">
+      Teléfono.
+    </ParamField>
+    <ParamField body="address" type="string | null">
+      Dirección.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+## Cuándo se puede refacturar
+
+La orden debe cumplir todo esto. Si algo no se cumple, la respuesta es `409` con su código y no se
+cambia nada.
+
+| Condición | `code` si no se cumple |
+|---|---|
+| La refacturación está activada en la tienda de la orden | `REINVOICE_DISABLED_FOR_STORE` |
+| La orden está pagada | `ORDER_NOT_PAID` |
+| La orden no está cancelada | `ORDER_CANCELLED` |
+| La factura vigente está autorizada | `FISCAL_NOT_AUTHORIZED` |
+| La factura vigente no es a consumidor final | `FINAL_CONSUMER_INVOICE` |
+| No hay otra refacturación en curso para la orden | `REINVOICE_IN_PROGRESS` |
+| La factura vigente se autorizó hace menos de 12 meses | `CREDIT_NOTE_DEADLINE_EXCEEDED` |
+| La cuenta tiene configurada la integración que emite y la que anula documentos fiscales | `FISCAL_FLOW_NOT_CONFIGURED` |
+
+No hay límite por caja, turno, día de negocio ni cantidad: una orden de un día ya cerrado se puede
+refacturar, y una orden refacturada se puede refacturar otra vez.
+
+Mientras una refacturación está en curso, la orden no se puede cancelar: las rutas de cancelación
+responden `409 REINVOICE_IN_PROGRESS`.
+
+## Petición
+
+<RequestExample>
+```bash cURL
+curl -X POST "https://api.fire.rest/api/v1/fire/external/orders/6820289e-7e8f-4b12-8974-3106e776a2ff/reinvoice" \
+  -H "x-api-key: <tu_api_key>" \
+  -H "Idempotency-Key: 5f0c1c9e-2f4b-4a55-9d0e-7a3f0f6b1c21" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reason": "CUSTOMER_DATA_CHANGE",
+    "client": {
+      "documentType": "CEDULA",
+      "documentNumber": "1102071808",
+      "name": "María José Torres",
+      "email": "mjtorres@example.com",
+      "phone": "0991234567",
+      "address": null
+    }
+  }'
+```
+</RequestExample>
+
+## Respuesta
+
+<ResponseField name="data.reinvoiceId" type="string">
+  UUID de la refacturación.
+</ResponseField>
+
+<ResponseField name="data.orderId" type="string">
+  UUID de la orden.
+</ResponseField>
+
+<ResponseField name="data.status" type="string">
+  `in_progress` al pedirla. Los demás valores están en
+  [Consultar refacturación](/es/api-reference/get-order-reinvoice#estados).
+</ResponseField>
+
+<ResponseExample>
+```json 202 — refacturación pedida
+{
+  "success": true,
+  "data": {
+    "reinvoiceId": "0b6f1d2a-93c4-4b1e-8a57-2d9c4e7f5a10",
+    "orderId": "6820289e-7e8f-4b12-8974-3106e776a2ff",
+    "status": "in_progress"
+  }
+}
+```
+
+```json 409 — una precondición no se cumple
+{
+  "success": false,
+  "error": "CONFLICT",
+  "code": "FINAL_CONSUMER_INVOICE",
+  "message": "…"
+}
+```
+
+```json 400 — documento inválido
+{
+  "success": false,
+  "error": "VALIDATION_ERROR",
+  "code": "REINVOICE_INVALID_DOCUMENT",
+  "message": "…"
+}
+```
+</ResponseExample>
+
+## Errores
+
+| HTTP | `code` | Cuándo |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Cuerpo inválido o con campos de más |
+| 400 | `IDEMPOTENCY_KEY_REQUIRED` | Falta el header `Idempotency-Key` |
+| 400 | `REINVOICE_INVALID_DOCUMENT` | El tipo de documento no existe o no se puede elegir en el país de la tienda, o el número no cumple sus reglas |
+| 404 | `ORDER_NOT_FOUND` | La orden no existe o es de otra cuenta o vendor |
+| 409 | `REINVOICE_DISABLED_FOR_STORE` · `ORDER_NOT_PAID` · `ORDER_CANCELLED` · `FISCAL_NOT_AUTHORIZED` · `FINAL_CONSUMER_INVOICE` · `REINVOICE_IN_PROGRESS` · `CREDIT_NOTE_DEADLINE_EXCEEDED` · `FISCAL_FLOW_NOT_CONFIGURED` | Una condición de [Cuándo se puede refacturar](#cuándo-se-puede-refacturar) no se cumple |
+| 409 | `REINVOICE_CUSTOMER_UNCHANGED` | El cliente enviado es igual al vigente |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | La misma `Idempotency-Key` con otro cuerpo |
+| 502 | `FISCAL_GATEWAY_ERROR` | El gateway fiscal no reservó la nota de crédito. No se cambió nada: puedes volver a pedirla |
+
+## Relacionado
+
+<CardGroup cols={2}>
+  <Card title="Refacturación" icon="file-pen" href="/es/guides/order-reinvoice">
+    El flujo completo: qué recibe el gateway fiscal y qué llega en los eventos.
+  </Card>
+  <Card title="Consultar refacturación" icon="magnifying-glass" href="/es/api-reference/get-order-reinvoice">
+    En qué va la refacturación y qué documentos produjo.
+  </Card>
+</CardGroup>

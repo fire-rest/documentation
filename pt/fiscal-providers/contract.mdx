@@ -321,6 +321,8 @@ cancelamento emite um documento novo e precisa dos mesmos dados da emissão.
 **Não enviamos referência ao documento original.** O provedor resolve o que compensa buscando a
 emissão do mesmo `orderCode` — que é a sua própria chave de idempotência, já indexada.
 
+**Anula a fatura vigente.** A fatura vigente do pedido é a última não anulada. Se o pedido foi [refaturado](#3-7-refaturamento), é a fatura nova, não a primeira.
+
 ### 3.3 Campos
 
 | Campo | Obrig. | O que é |
@@ -345,6 +347,7 @@ emissão do mesmo `orderCode` — que é a sua própria chave de idempotência, 
 | `client.billingInformation.locationInfo` | não | **Cidade e país do destinatário**: `{ city, country }`, cada um `{ uid, code, name }` do [catálogo de cidades](/pt/api-reference/list-cities). Chega quando o caixa envia, seja o caixa ou a injeção que pede o número. Com consumidor final não chega |
 | `totals` | não | **O que foi cobrado**, com o detalhamento de impostos. Valores **inteiros em string, ×10.000** — a mesma escala do evento do pedido. As porcentagens NÃO são escaladas. Ver [3.5](#3-5-client-e-totals-—-o-que-vem-da-venda) |
 | `metadata` | não | Chave-valor **da venda**. Opaco |
+| `reinvoice` | não | Só em um [refaturamento](#3-7-refaturamento), em `CANCEL` e `INVOICE`: `{ reason, replaces: { documentNumber } }`. Em uma venda ou anulação normal **não é enviado** |
 
 **Os campos vazios são omitidos.** Nunca enviamos `""`. Um campo ausente significa "não
 configurado"; uma string vazia não deve ser interpretada como valor válido.
@@ -822,6 +825,47 @@ arredondamento da conta já aplicado.
 - **O cancelamento** leva o mesmo detalhe da fatura.
 - Sem a opção, o corpo é exatamente o de sempre.
 
+### 3.7 Refaturamento
+
+Quando uma conta corrige os dados do cliente de uma venda já faturada, o FIREPOS anula a fatura
+vigente com uma nota de crédito e pede uma fatura nova, sobre o **mesmo pedido** e com o **mesmo
+`orderCode`**. São as duas operações de sempre, `CANCEL` e depois `INVOICE`, com um campo a mais na
+raiz do corpo:
+
+```json
+"reinvoice": {
+  "reason": "CUSTOMER_DATA_CHANGE",
+  "replaces": { "documentNumber": "001-055-000001198" }
+}
+```
+
+| Campo | O que é |
+|---|---|
+| `reinvoice.reason` | Por que o pedido é refaturado. Os motivos são publicados um a um em [Refaturamento](/pt/guides/order-reinvoice#motivos-reason) |
+| `reinvoice.replaces.documentNumber` | O `documentNumber` da fatura que é anulada e substituída. É o mesmo no `CANCEL` e no `INVOICE` |
+
+- **É opcional e aditivo.** Viaja só em um refaturamento. Em uma venda ou anulação normal o campo
+  não é enviado e o corpo é idêntico ao de sempre.
+- **Vai na raiz do corpo**, não dentro de `metadata`, na v1 e na v2.
+- **`client` viaja completo, como sempre**: o cliente anterior no `CANCEL` e o corrigido no
+  `INVOICE`. O bloco `reinvoice` não leva dados do cliente.
+- `businessDayDate`, `createdAt`, `device`, `totals` e o detalhe são os da venda original.
+
+**As duas regras que o provedor cumpre:**
+
+1. **`CANCEL` anula a fatura vigente do pedido**: a última não anulada. Uma fatura tem no máximo
+   uma nota de crédito, então a idempotência do `CANCEL` é pela fatura que ele anula. Exemplo: o
+   pedido teve a fatura `…1198`, foi refaturado e agora tem a `…1240`. Um `CANCEL` posterior anula a
+   `…1240` e entrega outra nota de crédito; não devolve a da `…1198`. Vale também para um `CANCEL`
+   sem `reinvoice`: cancelar um pedido já refaturado anula a fatura nova.
+2. **`INVOICE` com `reinvoice.replaces` é uma fatura nova**, que substitui a que
+   `replaces.documentNumber` nomeia. Não é uma duplicata da primeira: entrega um número novo.
+   Repetir a mesma solicitação, com o mesmo `replaces.documentNumber`, devolve o mesmo documento com
+   `"reused": true`.
+
+O FIREPOS pede o `INVOICE` só depois que o órgão autorizou a nota de crédito. O percurso completo,
+com os eventos que o emissor recebe, está em [Refaturamento](/pt/guides/order-reinvoice).
+
 ---
 
 ## 4. Idempotência
@@ -831,6 +875,10 @@ A chave é **`country` + `orderCode` + `operation`**.
 Repetir essa tripla deve devolver **o mesmo documento** com `"reused": true`, sem consumir outro
 sequencial. É a mesma chave que o FIRE usa do seu lado, para que um choque seja detectado nas duas
 pontas ao mesmo tempo.
+
+**Em um pedido refaturado a tripla não basta**: o mesmo pedido tem mais de uma fatura e pode ter
+mais de uma nota de crédito. `INVOICE` soma `reinvoice.replaces.documentNumber` à chave, e `CANCEL`
+é identificado pela fatura que anula. Veja [3.7](#3-7-refaturamento).
 
 ---
 

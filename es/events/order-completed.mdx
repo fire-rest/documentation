@@ -35,7 +35,7 @@ Las órdenes que siguen en `PENDING` de pago, o que fallan el pago, **nunca** pr
 |---|---|
 | Cobertura | Global (todos los países, todos los canales) |
 | Llave de idempotencia | `data.orderId` + `event.type` + `event.emittedAt` — ver [Idempotencia de tu lado](/es/events/delivery#idempotencia-de-tu-lado) |
-| Dispara más de una vez | No, salvo un reencolado o una reproducción — deduplica por la llave de arriba |
+| Dispara más de una vez | No, salvo un reencolado o una reproducción — deduplica por la llave de arriba. Excepción: en una [refacturación](/es/guides/order-reinvoice), la integración fiscal de la cuenta recibe otro `order.completed` de la misma orden, con `data.reinvoice` |
 | Orden | No garantizado entre órdenes — ordena por `data.createdAt` si necesitas orden |
 | Reintentos | Hasta 5 intentos con backoff exponencial |
 
@@ -69,6 +69,7 @@ Las claves top-level, en orden:
 | `metadata` | `object` (a menudo `{}`) | sí |
 | `orderLines` | `object[]` | sí |
 | `fulfillment` | `object` | sí |
+| `reinvoice` | `object \| null` | sí |
 
 ## Ejemplo — basado en un payload de producción (BR, sanitizado, montos ajustados)
 
@@ -1297,12 +1298,35 @@ existentes siguen funcionando sin cambios.
 El detalle campo por campo está en [`order.opened`](/es/events/order-opened#política-de-pago-diferido),
 el evento donde estos bloques más importan.
 
+## `data.reinvoice`
+
+<ResponseField name="reinvoice" type="object | null">
+  **Siempre presente.** `null` en una venta normal. Trae el bloque cuando este `order.completed` es la factura nueva de una [refacturación](/es/guides/order-reinvoice): la orden ya tenía una factura, se anuló con una nota de crédito y esta la reemplaza, con el cliente corregido en `client`.
+
+  <Expandable title="reinvoice">
+    <ResponseField name="reason" type="string">Por qué se refactura. Hoy, `CUSTOMER_DATA_CHANGE`. Ver [Motivos](/es/guides/order-reinvoice#motivos-reason).</ResponseField>
+    <ResponseField name="replaces.documentNumber" type="string">Número de la factura que esta reemplaza.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+```json
+"reinvoice": {
+  "reason": "CUSTOMER_DATA_CHANGE",
+  "replaces": { "documentNumber": "001-055-000001198" }
+}
+```
+
+Con `reinvoice`, el evento **no es una venta nueva ni un duplicado**: lleva el mismo `orderId` y el mismo `orderCode`, y los mismos productos, pagos y totales. Solo lo recibe la integración fiscal de la cuenta; los demás consumidores de `order.completed` no reciben un segundo evento.
+
+Ramifica por valor, no por presencia de la clave: `if (data.reinvoice)`.
+
 ## Errores comunes
 
 - **Decimales como strings × 10000.** `payments.totals[0].total === "229000"` significa 22.9 BRL. Usa una librería decimal; nunca con `parseFloat`.
 - **El casing es mixto en `payments.totals[]` y partes de `paymentMethods[]`.** Lee tanto `currencyCode` como `currencyCode` defensivamente. El builder V4 transforma la mayor parte del snapshot pero pasa los objetos de payment sin cambios.
 - **`fulfillment.delivery` puede estar presente incluso para servicios non-delivery** con ceros placeholder. Ramifica siempre por `fulfillment.service.code`.
 - **`client` puede ser un placeholder "FINAL_CONSUMER" populado** en BR — no es `null`. Trata `govIdType === "FINAL_CONSUMER"` como anónimo para analítica.
+- **Un `order.completed` con `data.reinvoice` no es otra venta.** Es la factura nueva de una refacturación sobre la misma orden. Ver [`data.reinvoice`](#data-reinvoice).
 - **`event.id` es el ID de ejecución del flow, no el ID de la orden.** No lo uses para deduplicar: cambia en cada reencolado. Usa la llave de dominio `data.orderId` + `event.type` + `event.emittedAt` (ver [Idempotencia de tu lado](/es/events/delivery#idempotencia-de-tu-lado)), y `orderId` como llave de negocio.
 - **Routing multi-tenant.** Usa `store.account.uid`, `store.vendor.uid` y `store.code` para enrutar al tenant correcto en tu sistema, aunque Fire ya da scope al flow de su lado.
 
