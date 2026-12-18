@@ -323,7 +323,9 @@ anulación emite un documento nuevo y necesita los mismos datos que la emisión.
 **No enviamos referencia al documento original.** El proveedor resuelve qué compensa buscando
 la emisión del mismo `orderCode` — que es su propia llave de idempotencia, ya indexada.
 
-**Anula la factura vigente.** La factura vigente de la orden es la última no anulada. Si la orden se [refacturó](#3-7-refacturación), es la factura nueva, no la primera.
+**Anula la factura vigente.** La factura vigente de la orden es la última no anulada. Si la orden se [refacturó](#refacturación), es la factura nueva, no la primera.
+
+**Lleva el bloque `fiscalRequest`**, con la fecha con que se emite la nota de crédito. Ver [3.7](#3-7-fiscalrequest).
 
 ### 3.3 Campos
 
@@ -331,8 +333,8 @@ la emisión del mismo `orderCode` — que es su propia llave de idempotencia, ya
 |---|---|---|
 | `country` | sí | ISO 3166-1 alpha-2. Rutea al sistema fiscal del país |
 | `operation` | sí | `INVOICE` · `CANCEL` · `REVERSE` (futuro) |
-| `businessDayDate` | sí | `YYYY-MM-DD`. **Día de negocio de la venta**, local del país. No es la fecha de autorización del ente ni un timestamp UTC |
-| `createdAt` | sí | ISO-8601, **siempre en UTC y con `Z`**. Momento en que se creó la orden. No reemplaza a `businessDayDate`: ese es el día contable con el que se emite, este es la hora del reloj en que ocurrió la venta, y en una venta de la madrugada no coinciden. Normalizamos a UTC antes de enviarlo, así que no tienes que interpretar zonas |
+| `businessDayDate` | sí | `YYYY-MM-DD`. **Día de negocio de la venta**, local del país. No es la fecha de autorización del ente ni un timestamp UTC. Siempre el de la venta original, también en un `CANCEL` y en una refacturación |
+| `createdAt` | sí | ISO-8601, **siempre en UTC y con `Z`**. Momento en que se creó la orden. No reemplaza a `businessDayDate`: ese es el día contable con el que se emite, este es la hora del reloj en que ocurrió la venta, y en una venta de la madrugada no coinciden. Normalizamos a UTC antes de enviarlo, así que no tienes que interpretar zonas. Siempre el de la venta original: la fecha con que se emite una nota de crédito o una factura de reemplazo va en `fiscalRequest.documentDate` |
 | `orderCode` | sí | Código de la venta. Parte de la llave de idempotencia |
 | `store.code` | sí | Código de tienda del negocio |
 | `store.storeFiscalConfig.govIdType` | sí | Tipo de identificación de **quien emite** (`RUC`, `CNPJ`, `RIF`, `NIT`…) |
@@ -349,7 +351,7 @@ la emisión del mismo `orderCode` — que es su propia llave de idempotencia, ya
 | `client.billingInformation.locationInfo` | no | **Ciudad y país del receptor**: `{ city, country }`, cada uno `{ uid, code, name }` del [catálogo de ciudades](/es/api-reference/list-cities). Llega cuando la caja lo manda, igual numere la caja o la inyección. Con consumidor final no llega |
 | `totals` | no | **Lo cobrado**, con el desglose de impuestos. Importes **enteros en string, ×10.000** — la misma escala que el evento de la orden. Los porcentajes NO se escalan. Ver [3.5](#3-5-client-y-totals-—-lo-que-viene-de-la-venta) |
 | `metadata` | no | Llave-valor **de la venta**. Opaco |
-| `reinvoice` | no | Solo en una [refacturación](#3-7-refacturación), en `CANCEL` e `INVOICE`: `{ reason, replaces: { documentNumber } }`. En una venta o anulación normal **no se envía** |
+| `fiscalRequest` | no | Con qué fecha se emite el documento y si es parte de una refacturación: `{ documentDate, outOfBusinessDay, isReinvoice, reason, replaces }`. Va en todo `CANCEL` y en el `INVOICE` de una refacturación. En el `INVOICE` de una venta normal **no se envía**. Ver [3.7](#3-7-fiscalrequest) |
 
 **Los campos vacíos se omiten.** Nunca enviamos `""`. Un campo ausente significa "no
 configurado"; un string vacío no debe interpretarse como valor válido.
@@ -830,15 +832,151 @@ evento [`order.completed`](/es/events/order-completed)**: camelCase, importes en
 - **La anulación** lleva el mismo detalle que la factura.
 - Sin la opción, el cuerpo es exactamente el de siempre.
 
-### 3.7 Refacturación
+### 3.7 `fiscalRequest`
+
+Dice **con qué fecha se emite el documento** y si es parte de una refacturación. Va en la raíz del
+cuerpo, en v1 y en v2, y llega **idéntico** en `data.fiscalRequest` del evento que recibe el emisor.
+
+```json
+"fiscalRequest": {
+  "documentDate": "2026-12-18T19:02:23.338Z",
+  "outOfBusinessDay": true,
+  "isReinvoice": false,
+  "reason": null,
+  "replaces": null
+}
+```
+
+| Campo | Tipo | Qué es |
+|---|---|---|
+| `documentDate` | string | ISO-8601, en UTC y con `Z`. **La fecha con que se emite el documento** |
+| `outOfBusinessDay` | boolean | `true` si el día de negocio de la venta ya estaba cerrado |
+| `isReinvoice` | boolean | `true` si el documento es parte de una [refacturación](#refacturación) |
+| `reason` | string \| null | Por qué se refactura. `null` si no es una refacturación |
+| `replaces` | object \| null | `{ documentNumber }`: la factura que se anula y se reemplaza. `null` si no es una refacturación |
+
+**Cuándo viaja**
+
+| Operación | `fiscalRequest` |
+|---|---|
+| `INVOICE` de una venta normal | No se envía. El cuerpo es el de siempre y el documento se emite con la fecha de la venta |
+| `CANCEL` | Siempre |
+| `INVOICE` de una refacturación | Siempre |
+
+**Qué valores lleva**
+
+| Caso | `documentDate` | `outOfBusinessDay` | `isReinvoice` | `reason` / `replaces` |
+|---|---|---|---|---|
+| Cancelación, mismo día de negocio | La de la venta | `false` | `false` | `null` / `null` |
+| Cancelación, día ya cerrado | La de la cancelación | `true` | `false` | `null` / `null` |
+| Refacturación, mismo día de negocio | La de la venta | `false` | `true` | `"CUSTOMER_DATA_CHANGE"` / `{ "documentNumber": "<factura reemplazada>" }` |
+| Refacturación, día ya cerrado | La de cada documento: una para la nota de crédito y otra para la factura nueva | `true` | `true` | Igual que arriba |
+
+**Reglas**
+
+- **Emite el documento con `documentDate`** y calcula con ella su código fiscal (CUFE o
+  equivalente). El cuerpo de numeración y el evento llevan la misma fecha, así que el código
+  coincide en los dos lados.
+- **`createdAt` y `businessDayDate` son siempre los de la venta original**, en el cuerpo de
+  numeración y en el evento, en todos los casos. Nunca son la fecha de la nota de crédito.
+- **Un reintento del mismo día repite el `documentDate`** del intento anterior. Otro día lleva la fecha nueva.
+- **Cada bloque dice una cosa distinta.** `fiscalRequest` es lo que FIRE pide. En el evento,
+  `fiscalRepresentation` es lo que el proveedor devolvió (número, código, QR) y `cancellation` es
+  quién canceló la orden, cuándo y por qué.
+
+**Ejemplo: cancelación con el día ya cerrado.** La venta es del 16 de diciembre y se cancela el 18,
+con ese día de negocio ya cerrado. `businessDayDate` y `createdAt` siguen siendo los de la venta; la
+nota de crédito se emite con `documentDate`. El evento resume los bloques que no cambian.
+
+<Tabs>
+  <Tab title="Numeración: CANCEL">
+    ```json {4-5,23-29}
+    {
+      "country": "EC",
+      "operation": "CANCEL",
+      "businessDayDate": "2026-12-16",
+      "createdAt": "2026-12-16T22:14:09.000Z",
+      "orderCode": "B4K9-1057",
+      "store": {
+        "code": "T001",
+        "storeFiscalConfig": { "govIdType": "RUC", "govIdNumber": "1790000000001", "metadata": {} }
+      },
+      "device": { "uid": "E319813889EC65D1", "name": "POS 1" },
+      "client": { "govIdType": "CI", "govIdNumber": "1102071809", "name": "Maria", "lastName": "Torre" },
+      "totals": [
+        {
+          "currencyCode": "USD",
+          "total": "100000",
+          "subtotalWithoutTaxes": "87000",
+          "taxValue": "13000",
+          "taxes": [{ "name": "IVA", "base": "87000", "rate": "0.15", "amount": "13000" }]
+        }
+      ],
+      "metadata": {},
+      "fiscalRequest": {
+        "documentDate": "2026-12-18T19:02:23.338Z",
+        "outOfBusinessDay": true,
+        "isReinvoice": false,
+        "reason": null,
+        "replaces": null
+      }
+    }
+    ```
+
+    Responde con la nota de crédito `001-056-000000214`.
+  </Tab>
+  <Tab title="Evento: order.cancelled">
+    ```json {11-12,15-21}
+    {
+      "event": {
+        "id": "0f6c2b1e-5d1a-4a55-9a0e-7b1f2c3d4e5f",
+        "type": "order.cancelled",
+        "emittedAt": "2026-12-18T19:02:24.120Z",
+        "createdAt": "2026-12-18T19:02:24.480Z"
+      },
+      "data": {
+        "orderId": "9d2f6c1a-3b7e-4c58-a1d4-5e6f7a8b9c0d",
+        "orderCode": "B4K9-1057",
+        "businessDayDate": "2026-12-16",
+        "createdAt": "2026-12-16T22:14:09.000Z",
+        "status": "CANCELLED",
+        "paymentStatus": "SUCCEEDED",
+        "fiscalRequest": {
+          "documentDate": "2026-12-18T19:02:23.338Z",
+          "outOfBusinessDay": true,
+          "isReinvoice": false,
+          "reason": null,
+          "replaces": null
+        },
+        "fiscalRepresentation": { "documentType": "CREDIT_NOTE", "documentNumber": "001-056-000000214" },
+        "cancellation": {
+          "cancellationId": "5b1e7c42-8a90-4f3d-b6c1-2e4d6f8a0b1c",
+          "cancelledAt": "2026-12-18T19:02:21.905Z",
+          "cancelledBy": "4fadc5f3-d9da-4756-978d-5a8cffc25d40",
+          "cancellationType": "OTHER",
+          "cancellationGroup": "Other",
+          "cancellationReason": "Customer requested cancellation",
+          "cancellationNote": null,
+          "cancellationSource": "backoffice"
+        }
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+#### Refacturación
 
 Cuando una cuenta corrige los datos del cliente de una venta ya facturada, FIREPOS anula la factura
 vigente con una nota de crédito y pide una factura nueva, sobre la **misma orden** y con el **mismo
-`orderCode`**. Son las dos operaciones de siempre, `CANCEL` y después `INVOICE`, con un campo más en
-la raíz del cuerpo:
+`orderCode`**. Son las dos operaciones de siempre, `CANCEL` y después `INVOICE`, las dos con
+`fiscalRequest.isReinvoice: true`:
 
 ```json
-"reinvoice": {
+"fiscalRequest": {
+  "documentDate": "2026-12-16T17:41:00.000Z",
+  "outOfBusinessDay": false,
+  "isReinvoice": true,
   "reason": "CUSTOMER_DATA_CHANGE",
   "replaces": { "documentNumber": "001-055-000001198" }
 }
@@ -846,14 +984,14 @@ la raíz del cuerpo:
 
 | Campo | Qué es |
 |---|---|
-| `reinvoice.reason` | Por qué se refactura. Los motivos se publican uno a uno en [Refacturación](/es/guides/order-reinvoice#motivos-reason) |
-| `reinvoice.replaces.documentNumber` | El `documentNumber` de la factura que se anula y se reemplaza. Es el mismo en el `CANCEL` y en el `INVOICE` |
+| `fiscalRequest.reason` | Por qué se refactura. Los motivos se publican uno a uno en [Refacturación](/es/guides/order-reinvoice#motivos-reason) |
+| `fiscalRequest.replaces.documentNumber` | El `documentNumber` de la factura que se anula y se reemplaza. Es el mismo en el `CANCEL` y en el `INVOICE` |
 
-- **Es opcional y aditivo.** Viaja solo en una refacturación. En una venta o anulación normal el
-  campo no se envía y el cuerpo es idéntico al de siempre.
-- **Va en la raíz del cuerpo**, no dentro de `metadata`, en v1 y en v2.
+- **`reason` y `replaces` son los mismos en el `CANCEL` y en el `INVOICE`.** `documentDate` es la de
+  cada documento: con el día ya cerrado, la nota de crédito y la factura nueva llevan cada una la
+  suya.
 - **`client` viaja completo, como siempre**: el cliente anterior en el `CANCEL` y el corregido en el
-  `INVOICE`. El bloque `reinvoice` no lleva datos del cliente.
+  `INVOICE`. El bloque `fiscalRequest` no lleva datos del cliente.
 - `businessDayDate`, `createdAt`, `device`, `totals` y el detalle son los de la venta original.
 
 **Las dos reglas que cumple el proveedor:**
@@ -862,8 +1000,9 @@ la raíz del cuerpo:
    sumo una nota de crédito, así que la idempotencia de `CANCEL` es por la factura que anula.
    Ejemplo: la orden tuvo la factura `…1198`, se refacturó y ahora tiene la `…1240`. Un `CANCEL`
    posterior anula la `…1240` y entrega otra nota de crédito; no devuelve la de la `…1198`. Vale
-   también para un `CANCEL` sin `reinvoice`: cancelar una orden ya refacturada anula la factura nueva.
-2. **`INVOICE` con `reinvoice.replaces` es una factura nueva**, que reemplaza a la que nombra
+   también para un `CANCEL` con `isReinvoice: false`: cancelar una orden ya refacturada anula la
+   factura nueva.
+2. **`INVOICE` con `fiscalRequest.replaces` es una factura nueva**, que reemplaza a la que nombra
    `replaces.documentNumber`. No es un duplicado de la primera: entrega un número nuevo. Repetir la
    misma solicitud, con el mismo `replaces.documentNumber`, devuelve el mismo documento con
    `"reused": true`.
@@ -885,8 +1024,8 @@ Esto asume que el `orderCode` es único por cuenta y país. Es la misma suposici
 las dos partes.
 
 **En una orden refacturada la terna no alcanza**: la misma orden tiene más de una factura y puede
-tener más de una nota de crédito. `INVOICE` suma `reinvoice.replaces.documentNumber` a la llave, y
-`CANCEL` se identifica por la factura que anula. Ver [3.7](#3-7-refacturación).
+tener más de una nota de crédito. `INVOICE` suma `fiscalRequest.replaces.documentNumber` a la llave, y
+`CANCEL` se identifica por la factura que anula. Ver [Refacturación](#refacturación).
 
 ---
 

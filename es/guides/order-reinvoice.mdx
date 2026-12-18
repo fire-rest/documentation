@@ -8,7 +8,7 @@ Una venta ya facturada necesita otros datos del cliente: otro documento, otro no
 **La venta no se cancela.** La orden sigue `COMPLETED`, no vuelve a cocina, no hay devolución y cuenta una sola vez. Productos, pagos, totales, fecha y dispositivo son los de la venta original.
 
 <Info>
-  **No hay eventos ni operaciones nuevas.** La nota de crédito sale con el `CANCEL` y el [`order.cancelled`](/es/events/order-cancelled) de siempre; la factura nueva, con el `INVOICE` y el [`order.completed`](/es/events/order-completed) de siempre. Lo único nuevo es el bloque [`reinvoice`](#el-bloque-reinvoice), que avisa que se trata de una refacturación.
+  **No hay eventos ni operaciones nuevas.** La nota de crédito sale con el `CANCEL` y el [`order.cancelled`](/es/events/order-cancelled) de siempre; la factura nueva, con el `INVOICE` y el [`order.completed`](/es/events/order-completed) de siempre. Lo que avisa que se trata de una refacturación es el bloque [`fiscalRequest`](#el-bloque-fiscalrequest), con `isReinvoice: true`.
 </Info>
 
 ## El flujo
@@ -20,13 +20,13 @@ sequenceDiagram
     participant F as FIREPOS
     participant G as Gateway fiscal
     participant E as Emisor fiscal
-    F->>G: 1. CANCEL + reinvoice (cliente anterior)
+    F->>G: 1. CANCEL + fiscalRequest (cliente anterior)
     G-->>F: número de la nota de crédito
-    F->>E: 2. order.cancelled + reinvoice (cliente anterior)
+    F->>E: 2. order.cancelled + fiscalRequest (cliente anterior)
     E-->>F: callback: nota de crédito autorizada
-    F->>G: 3. INVOICE + reinvoice (cliente nuevo)
+    F->>G: 3. INVOICE + fiscalRequest (cliente nuevo)
     G-->>F: número de la factura nueva
-    F->>E: 4. order.completed + reinvoice (cliente nuevo)
+    F->>E: 4. order.completed + fiscalRequest (cliente nuevo)
     E-->>F: callback: factura autorizada
     Note over F: order.invoiced
 ```
@@ -39,43 +39,67 @@ sequenceDiagram
 | 4 | [`order.completed`](/es/events/order-completed) | Integración fiscal de la cuenta | El nuevo | Factura nueva |
 
 - **Es secuencial.** FIREPOS pide la factura nueva (pasos 3 y 4) solo después de que el ente autorizó la nota de crédito.
-- **Sin gateway fiscal**, los pasos 1 y 3 no existen: los dos eventos salen con `fiscalRepresentation: null` y el emisor numera. El bloque `reinvoice` viaja igual en los dos eventos.
+- **Sin gateway fiscal**, los pasos 1 y 3 no existen: los dos eventos salen con `fiscalRepresentation: null` y el emisor numera. El bloque `fiscalRequest` viaja igual en los dos eventos.
 - **Solo la integración fiscal recibe los dos eventos.** Los demás consumidores de `order.cancelled` y `order.completed` de la cuenta (cocina, canales, reportes) no reciben nada: para ellos la venta no cambió.
 - **Al autorizarse la factura nueva sale [`order.invoiced`](/es/events/order-invoiced)**, como en cualquier venta, con el cliente y el documento nuevos. **No sale [`order.reversed`](/es/events/order-reversed).**
 
-## El bloque `reinvoice`
+## El bloque `fiscalRequest`
 
-Dos campos, iguales en los cuatro mensajes:
+Es el bloque que lleva toda nota de crédito, con `isReinvoice: true`. Viaja en los cuatro mensajes: en la raíz del cuerpo del gateway fiscal y en `data.fiscalRequest` del evento. **El gateway y el evento de un mismo documento llevan el bloque idéntico.**
 
 ```json
 {
-  "reinvoice": {
+  "fiscalRequest": {
+    "documentDate": "2026-12-18T15:20:11.000Z",
+    "outOfBusinessDay": true,
+    "isReinvoice": true,
     "reason": "CUSTOMER_DATA_CHANGE",
     "replaces": { "documentNumber": "001-055-000001198" }
   }
 }
 ```
 
-<ResponseField name="reinvoice.reason" type="string">
+<ResponseField name="fiscalRequest.documentDate" type="string">
+  ISO-8601, en UTC y con `Z`. **La fecha con que se emite el documento.** Con ella se calcula su código fiscal (CUFE o equivalente).
+</ResponseField>
+
+<ResponseField name="fiscalRequest.outOfBusinessDay" type="boolean">
+  `true` si el día de negocio de la venta ya estaba cerrado.
+</ResponseField>
+
+<ResponseField name="fiscalRequest.isReinvoice" type="boolean">
+  `true` en los cuatro mensajes de una refacturación.
+</ResponseField>
+
+<ResponseField name="fiscalRequest.reason" type="string">
   Por qué se refactura. Ver [Motivos](#motivos-reason).
 </ResponseField>
 
-<ResponseField name="reinvoice.replaces.documentNumber" type="string">
+<ResponseField name="fiscalRequest.replaces.documentNumber" type="string">
   Número de la factura que se anula y se reemplaza. Es el mismo en la nota de crédito y en la factura nueva.
 </ResponseField>
 
+| Cuándo se refactura | `documentDate` | `outOfBusinessDay` |
+|---|---|---|
+| El mismo día de negocio de la venta | La de la venta, en los cuatro mensajes | `false` |
+| Con el día de negocio ya cerrado | La de cada documento: una en los pasos 1 y 2 (nota de crédito) y otra en los pasos 3 y 4 (factura nueva) | `true` |
+
+`createdAt` y `businessDayDate` son **siempre los de la venta original**, en los cuatro mensajes. Nunca son la fecha de la nota de crédito ni la de la factura nueva.
+
 El bloque **no lleva datos del cliente**: viajan completos en `client`, como siempre. El anterior en la nota de crédito y el nuevo en la factura. Tampoco dice en qué paso va: la operación (`CANCEL` o `INVOICE`) y el evento (`order.cancelled` u `order.completed`) ya lo dicen.
 
-| Dónde viaja | En una refacturación | En una venta o anulación normal |
+| Mensaje | En una refacturación | Fuera de una refacturación |
 |---|---|---|
-| Eventos `order.cancelled` y `order.completed`: `data.reinvoice` | El bloque | **`null`** (la clave está siempre) |
-| Gateway fiscal, `CANCEL` e `INVOICE`: `reinvoice` en la raíz del cuerpo | El bloque | **Ausente** (el cuerpo es idéntico al de hoy) |
+| Gateway fiscal, `CANCEL` | El bloque, con `isReinvoice: true` | El bloque, con `isReinvoice: false` |
+| Evento `order.cancelled` | El bloque, con `isReinvoice: true` | El bloque, con `isReinvoice: false`. **`null`** si la venta nunca se facturó (la clave está siempre) |
+| Gateway fiscal, `INVOICE` | El bloque, con `isReinvoice: true` | **Ausente**: el cuerpo de una venta normal no lo lleva |
+| Evento `order.completed` | El bloque, con `isReinvoice: true` | **`null`** (la clave está siempre) |
 
-Ramifica por valor en los eventos y por presencia en el gateway:
+Ramifica por `isReinvoice`, no por la presencia del bloque: una cancelación también lo lleva.
 
 ```js
-if (data.reinvoice) {
-  // refacturación: data.reinvoice.replaces.documentNumber es la factura reemplazada
+if (data.fiscalRequest?.isReinvoice) {
+  // refacturación: data.fiscalRequest.replaces.documentNumber es la factura reemplazada
 }
 ```
 
@@ -89,7 +113,7 @@ Cada motivo se documenta en esta tabla antes de usarse.
 
 ## Cómo se ven las dos partes
 
-Los ejemplos usan datos de muestra y resumen los campos que no cambian. Lo resaltado es lo que distingue una refacturación de una venta o anulación normal.
+Los ejemplos usan datos de muestra y resumen los campos que no cambian. La venta es del 16 de diciembre y se refactura el 18, con ese día de negocio ya cerrado. Lo resaltado es lo que distingue una refacturación de una venta o anulación normal.
 
 ### Nota de crédito: pasos 1 y 2
 
@@ -97,7 +121,7 @@ Los ejemplos usan datos de muestra y resumen los campos que no cambian. Lo resal
   <div style={{minWidth: 0}}>
     **Gateway fiscal: `CANCEL`**
 
-    ```json {12-15}
+    ```json {4-5,12-18}
     {
       "country": "EC",
       "operation": "CANCEL",
@@ -109,7 +133,10 @@ Los ejemplos usan datos de muestra y resumen los campos que no cambian. Lo resal
       "client": { "govIdType": "CI", "govIdNumber": "1102071809", "name": "Maria Torre" },
       "totals": [ /* … */ ],
       "metadata": {},
-      "reinvoice": {
+      "fiscalRequest": {
+        "documentDate": "2026-12-18T15:20:11.000Z",
+        "outOfBusinessDay": true,
+        "isReinvoice": true,
         "reason": "CUSTOMER_DATA_CHANGE",
         "replaces": { "documentNumber": "001-055-000001198" }
       }
@@ -121,26 +148,31 @@ Los ejemplos usan datos de muestra y resumen los campos que no cambian. Lo resal
   <div style={{minWidth: 0}}>
     **Evento: `order.cancelled`**
 
-    ```json {13-14,17-20}
+    ```json {6-7,12-18,22-23}
     {
       "event": { "id": "…", "type": "order.cancelled", "emittedAt": "…", "createdAt": "…" },
       "data": {
         "orderId": "6820289e-7e8f-4b12-8974-3106e776a2ff",
         "orderCode": "A7F3-2291",
+        "businessDayDate": "2026-12-16",
+        "createdAt": "2026-12-16T17:41:00.000Z",
         "status": "CANCELLED",
         "paymentStatus": "SUCCEEDED",
         /* store, device, payments, orderLines: los de la venta original */
         "client": { "govIdType": "CI", "govIdNumber": "1102071809", "name": "Maria Torre" },
+        "fiscalRequest": {
+          "documentDate": "2026-12-18T15:20:11.000Z",
+          "outOfBusinessDay": true,
+          "isReinvoice": true,
+          "reason": "CUSTOMER_DATA_CHANGE",
+          "replaces": { "documentNumber": "001-055-000001198" }
+        },
         "fiscalRepresentation": { "documentType": "CREDIT_NOTE", "documentNumber": "001-056-000000210" /* … */ },
         "cancellation": {
           "cancellationId": "…",
           "cancellationReason": "CUSTOMER_DATA_CHANGE",
           "cancellationSource": "REINVOICE",
           "fiscal": { /* la factura que se anula */ }
-        },
-        "reinvoice": {
-          "reason": "CUSTOMER_DATA_CHANGE",
-          "replaces": { "documentNumber": "001-055-000001198" }
         }
       },
       "_meta": { "executionId": "…", "flowId": "…", "attempt": "1" }
@@ -151,7 +183,7 @@ Los ejemplos usan datos de muestra y resumen los campos que no cambian. Lo resal
   </div>
 </Columns>
 
-El evento lleva `status: "CANCELLED"` porque es el mismo `order.cancelled` de una anulación. **La orden no está cancelada**: `data.reinvoice` con valor es la señal de que sigue viva y de que después llega la factura nueva.
+El evento lleva `status: "CANCELLED"` porque es el mismo `order.cancelled` de una anulación. **La orden no está cancelada**: `data.fiscalRequest.isReinvoice: true` es la señal de que sigue viva y de que después llega la factura nueva.
 
 ### Factura nueva: pasos 3 y 4
 
@@ -159,7 +191,7 @@ El evento lleva `status: "CANCELLED"` porque es el mismo `order.cancelled` de un
   <div style={{minWidth: 0}}>
     **Gateway fiscal: `INVOICE`**
 
-    ```json {9,12-15}
+    ```json {4-5,9,12-18}
     {
       "country": "EC",
       "operation": "INVOICE",
@@ -171,7 +203,10 @@ El evento lleva `status: "CANCELLED"` porque es el mismo `order.cancelled` de un
       "client": { "govIdType": "CI", "govIdNumber": "1102071808", "name": "María José Torres" },
       "totals": [ /* … */ ],
       "metadata": {},
-      "reinvoice": {
+      "fiscalRequest": {
+        "documentDate": "2026-12-18T15:21:07.000Z",
+        "outOfBusinessDay": true,
+        "isReinvoice": true,
         "reason": "CUSTOMER_DATA_CHANGE",
         "replaces": { "documentNumber": "001-055-000001198" }
       }
@@ -183,21 +218,26 @@ El evento lleva `status: "CANCELLED"` porque es el mismo `order.cancelled` de un
   <div style={{minWidth: 0}}>
     **Evento: `order.completed`**
 
-    ```json {9,11-14}
+    ```json {6-7,11-18}
     {
       "event": { "id": "…", "type": "order.completed", "emittedAt": "…", "createdAt": "…" },
       "data": {
         "orderId": "6820289e-7e8f-4b12-8974-3106e776a2ff",
         "orderCode": "A7F3-2291",
+        "businessDayDate": "2026-12-16",
+        "createdAt": "2026-12-16T17:41:00.000Z",
         "status": "COMPLETED",
         "paymentStatus": "SUCCEEDED",
         /* store, device, payments, orderLines: los de la venta original */
         "client": { "govIdType": "CI", "govIdNumber": "1102071808", "name": "María José Torres" },
-        "fiscalRepresentation": { "documentType": "SALE_INVOICE", "documentNumber": "001-055-000001240" /* … */ },
-        "reinvoice": {
+        "fiscalRequest": {
+          "documentDate": "2026-12-18T15:21:07.000Z",
+          "outOfBusinessDay": true,
+          "isReinvoice": true,
           "reason": "CUSTOMER_DATA_CHANGE",
           "replaces": { "documentNumber": "001-055-000001198" }
-        }
+        },
+        "fiscalRepresentation": { "documentType": "SALE_INVOICE", "documentNumber": "001-055-000001240" /* … */ }
       },
       "_meta": { "executionId": "…", "flowId": "…", "attempt": "1" }
     }
@@ -207,22 +247,23 @@ El evento lleva `status: "CANCELLED"` porque es el mismo `order.cancelled` de un
   </div>
 </Columns>
 
-`businessDayDate`, `createdAt` y `device` son los de la venta original en los cuatro mensajes: es la misma venta y el mismo punto de emisión.
+`businessDayDate`, `createdAt` y `device` son los de la venta original en los cuatro mensajes: es la misma venta y el mismo punto de emisión. La fecha de cada documento es su `documentDate`: acá, una para la nota de crédito y otra para la factura nueva. Si se refactura el mismo día de negocio de la venta, `documentDate` es la de la venta en los cuatro mensajes y `outOfBusinessDay` es `false`.
 
 ## Reglas para el proveedor fiscal y el emisor
 
 La refacturación se activa en una cuenta cuando su proveedor fiscal y su emisor cumplen estas reglas.
 
 1. **`CANCEL` anula la factura vigente de la orden.** La vigente es la última no anulada. Una factura tiene a lo sumo una nota de crédito, así que la idempotencia de `CANCEL` es por la factura que anula, no solo por `orderCode`. Ejemplo: la orden tuvo la factura `…1198`, se refacturó y ahora tiene la `…1240`. Un `CANCEL` posterior anula la `…1240` y entrega otra nota de crédito; no devuelve la de la `…1198`.
-2. **`INVOICE` con `reinvoice.replaces` es una factura nueva.** Reemplaza a la que nombra `replaces.documentNumber`; no es un duplicado de la primera y recibe un número nuevo. Su idempotencia incluye `replaces.documentNumber`: repetir la misma solicitud devuelve el mismo número.
-3. **Emisión.** Un `order.completed` con `reinvoice` se emite aunque la orden ya tenga una nota de crédito.
-4. **Anulación.** Un `order.cancelled` con `reinvoice` emite la nota de crédito y **no cierra la orden**: después llega el `order.completed` de la regla 3. Un `order.cancelled` con `reinvoice: null` es una anulación de siempre.
-5. **Compatibilidad.** `"reinvoice": null`, o el campo ausente, no cambia nada de lo que se hace hoy.
+2. **`INVOICE` con `fiscalRequest.replaces` es una factura nueva.** Reemplaza a la que nombra `replaces.documentNumber`; no es un duplicado de la primera y recibe un número nuevo. Su idempotencia incluye `replaces.documentNumber`: repetir la misma solicitud devuelve el mismo número.
+3. **Emisión.** Un `order.completed` con `fiscalRequest.isReinvoice: true` se emite aunque la orden ya tenga una nota de crédito.
+4. **Anulación.** Un `order.cancelled` con `fiscalRequest.isReinvoice: true` emite la nota de crédito y **no cierra la orden**: después llega el `order.completed` de la regla 3. Con `isReinvoice: false` es una anulación de siempre.
+5. **Fecha.** Cada documento se emite con su `fiscalRequest.documentDate`, y con ella se calcula su código fiscal (CUFE o equivalente). El gateway y el evento llevan la misma, así que el código coincide.
+6. **Venta normal.** `"fiscalRequest": null` en un `order.completed`, o el campo ausente en un `INVOICE`, es una venta normal: se emite con la fecha de la venta, como siempre.
 
-**Cancelar después una orden ya refacturada** va como cualquier cancelación, sin bloque `reinvoice`. Por la regla 1, se anula la factura vigente, que es la nueva.
+**Cancelar después una orden ya refacturada** va como cualquier cancelación, con `isReinvoice: false`. Por la regla 1, se anula la factura vigente, que es la nueva.
 
 <Note>
-  **Si el flujo de la cuenta arma el cuerpo con una plantilla**, el emisor recibe el bloque solo si la plantilla lo incluye. En los flujos que emiten y anulan documentos fiscales, suma la clave con la variable entre comillas, como las demás: `"reinvoice": "{{trigger.data.reinvoice}}"`. En una venta normal resuelve a `null`.
+  **Si el flujo de la cuenta arma el cuerpo con una plantilla**, el emisor recibe el bloque solo si la plantilla lo incluye. En los flujos que emiten y anulan documentos fiscales, suma la clave con la variable entre comillas, como las demás: `"fiscalRequest": "{{trigger.data.fiscalRequest}}"`. En una venta normal resuelve a `null`.
 </Note>
 
 ## Si un documento se rechaza
@@ -230,7 +271,7 @@ La refacturación se activa en una cuenta cuando su proveedor fiscal y su emisor
 | Qué pasó | Cómo queda la orden | Qué llega después |
 |---|---|---|
 | El ente rechaza la nota de crédito | Con su factura original vigente y el cliente sin cambios. La refacturación termina ahí | Nada. No se pide la factura nueva |
-| El ente rechaza la factura nueva | Con la nota de crédito autorizada y la factura nueva pendiente | Otro `order.completed` con el mismo bloque `reinvoice` y el mismo número reservado, cuando se reintenta |
+| El ente rechaza la factura nueva | Con la nota de crédito autorizada y la factura nueva pendiente | Otro `order.completed` con el mismo `fiscalRequest.replaces` y el mismo número reservado, cuando se reintenta |
 
 ## Activarla en una tienda
 
@@ -255,14 +296,14 @@ Se pide desde el Backoffice de FIREPOS o por API:
 ## Relacionado
 
 <CardGroup cols={2}>
-  <Card title="Contrato del proveedor fiscal" icon="file-contract" href="/es/fiscal-providers/contract#3-7-refacturación">
-    El campo `reinvoice` en la solicitud de numeración.
+  <Card title="Contrato del proveedor fiscal" icon="file-contract" href="/es/fiscal-providers/contract#3-7-fiscalrequest">
+    El bloque `fiscalRequest` en la solicitud de numeración.
   </Card>
-  <Card title="order.cancelled" icon="ban" href="/es/events/order-cancelled#data-reinvoice">
-    `data.reinvoice` en el evento de la nota de crédito.
+  <Card title="order.cancelled" icon="ban" href="/es/events/order-cancelled#data-fiscalrequest">
+    `data.fiscalRequest` en el evento de la nota de crédito.
   </Card>
-  <Card title="order.completed" icon="receipt" href="/es/events/order-completed#data-reinvoice">
-    `data.reinvoice` en el evento de la factura nueva.
+  <Card title="order.completed" icon="receipt" href="/es/events/order-completed#data-fiscalrequest">
+    `data.fiscalRequest` en el evento de la factura nueva.
   </Card>
   <Card title="order.invoiced" icon="file-invoice" href="/es/events/order-invoiced">
     Llega otra vez cuando se autoriza la factura nueva.

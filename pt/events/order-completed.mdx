@@ -35,7 +35,7 @@ Pedidos que ainda estão `PENDING` de pagamento, ou que falham o pagamento, **nu
 |---|---|
 | Cobertura | Global (todos os países, todos os canais) |
 | Chave de idempotência | `data.orderId` + `event.type` + `event.emittedAt` — veja [Idempotência do seu lado](/pt/events/delivery#idempotência-do-seu-lado) |
-| Dispara mais de uma vez | Não, salvo recolocação na fila ou reprocessamento — deduplique pela chave acima. Exceção: em um [refaturamento](/pt/guides/order-reinvoice), a integração fiscal da conta recebe outro `order.completed` do mesmo pedido, com `data.reinvoice` |
+| Dispara mais de uma vez | Não, salvo recolocação na fila ou reprocessamento — deduplique pela chave acima. Exceção: em um [refaturamento](/pt/guides/order-reinvoice), a integração fiscal da conta recebe outro `order.completed` do mesmo pedido, com `data.fiscalRequest.isReinvoice: true` |
 | Ordem | Não garantida entre pedidos — ordene por `data.createdAt` se precisar |
 | Retentativas | Até 5 tentativas com backoff exponencial |
 
@@ -69,7 +69,7 @@ As chaves top-level, em ordem:
 | `metadata` | `object` (frequentemente `{}`) | sim |
 | `orderLines` | `object[]` | sim |
 | `fulfillment` | `object` | sim |
-| `reinvoice` | `object \| null` | sim |
+| `fiscalRequest` | `object \| null` | sim |
 
 ## Exemplo — baseado em um payload de produção (BR, sanitizado, valores ajustados)
 
@@ -1328,27 +1328,35 @@ consumidores existentes continuam funcionando sem alteração.
 O detalhe campo a campo está em [`order.opened`](/pt/events/order-opened#política-de-pagamento-diferido),
 o evento onde estes blocos mais importam.
 
-## `data.reinvoice`
+## `data.fiscalRequest`
 
-<ResponseField name="reinvoice" type="object | null">
-  **Sempre presente.** `null` em uma venda normal. Traz o bloco quando este `order.completed` é a fatura nova de um [refaturamento](/pt/guides/order-reinvoice): o pedido já tinha uma fatura, ela foi anulada com uma nota de crédito e esta a substitui, com o cliente corrigido em `client`.
+<ResponseField name="fiscalRequest" type="object | null">
+  **Sempre presente.** `null` em uma venda normal. Traz o bloco quando este `order.completed` é a fatura nova de um [refaturamento](/pt/guides/order-reinvoice): o pedido já tinha uma fatura, ela foi anulada com uma nota de crédito e esta a substitui, com o cliente corrigido em `client`. É idêntico ao `fiscalRequest` do `INVOICE` que o [provedor fiscal](/pt/fiscal-providers/contract#3-7-fiscalrequest) recebe.
 
-  <Expandable title="reinvoice">
+  <Expandable title="fiscalRequest">
+    <ResponseField name="documentDate" type="string">ISO-8601, em UTC e com `Z`. **A data com que a fatura nova é emitida**: a da venda se o refaturamento acontece no mesmo dia de negócio; a da fatura nova se aquele dia já fechou. Com ela se calcula o seu código fiscal (CUFE ou equivalente).</ResponseField>
+    <ResponseField name="outOfBusinessDay" type="boolean">`true` se o dia de negócio da venda já estava fechado.</ResponseField>
+    <ResponseField name="isReinvoice" type="boolean">`true`: o evento é a fatura nova de um refaturamento.</ResponseField>
     <ResponseField name="reason" type="string">Por que o pedido é refaturado. Hoje, `CUSTOMER_DATA_CHANGE`. Veja [Motivos](/pt/guides/order-reinvoice#motivos-reason).</ResponseField>
     <ResponseField name="replaces.documentNumber" type="string">Número da fatura que esta substitui.</ResponseField>
   </Expandable>
 </ResponseField>
 
 ```json
-"reinvoice": {
+"fiscalRequest": {
+  "documentDate": "2026-12-18T15:21:07.000Z",
+  "outOfBusinessDay": true,
+  "isReinvoice": true,
   "reason": "CUSTOMER_DATA_CHANGE",
   "replaces": { "documentNumber": "001-055-000001198" }
 }
 ```
 
-Com `reinvoice`, o evento **não é uma venda nova nem uma duplicata**: leva o mesmo `orderId` e o mesmo `orderCode`, e os mesmos produtos, pagamentos e totais. Só a integração fiscal da conta o recebe; os demais consumidores de `order.completed` não recebem um segundo evento.
+Com `isReinvoice: true`, o evento **não é uma venda nova nem uma duplicata**: leva o mesmo `orderId` e o mesmo `orderCode`, e os mesmos produtos, pagamentos e totais. Só a integração fiscal da conta o recebe; os demais consumidores de `order.completed` não recebem um segundo evento.
 
-Ramifique por valor, não por presença da chave: `if (data.reinvoice)`.
+`data.createdAt` e `data.businessDayDate` continuam sendo os da venda original. A fatura nova é emitida com `fiscalRequest.documentDate`.
+
+Ramifique por valor, não por presença da chave: `if (data.fiscalRequest?.isReinvoice)`.
 
 ## Erros comuns
 
@@ -1356,7 +1364,7 @@ Ramifique por valor, não por presença da chave: `if (data.reinvoice)`.
 - **O casing é misto em `payments.totals[]` e partes de `paymentMethods[]`.** Leia tanto `currencyCode` quanto `currencyCode` defensivamente. O builder V4 transforma a maior parte do snapshot mas passa os objetos de payment sem alteração.
 - **`fulfillment.delivery` pode estar presente mesmo para serviços non-delivery** com zeros placeholder. Sempre ramifique em `fulfillment.service.code`.
 - **`client` pode ser um placeholder "FINAL_CONSUMER" populado** em qualquer país — não é `null`. Trate `govIdType === "FINAL_CONSUMER"` como anônimo para analítica.
-- **Um `order.completed` com `data.reinvoice` não é outra venda.** É a fatura nova de um refaturamento sobre o mesmo pedido. Veja [`data.reinvoice`](#data-reinvoice).
+- **Um `order.completed` com `data.fiscalRequest.isReinvoice: true` não é outra venda.** É a fatura nova de um refaturamento sobre o mesmo pedido. Veja [`data.fiscalRequest`](#data-fiscalrequest).
 - **`event.id` é o ID de execução do flow, não o ID do pedido.** Não deduplique por ele: muda a cada recolocação na fila. Use a chave de domínio `data.orderId` + `event.type` + `event.emittedAt` (veja [Idempotência do seu lado](/pt/events/delivery#idempotência-do-seu-lado)), e `orderId` como chave de negócio.
 - **Routing multi-tenant.** Use `store.account.uid`, `store.vendor.uid` e `store.code` para rotear ao tenant correto no seu sistema, mesmo que o Fire já dê escopo ao flow do lado dele.
 
