@@ -35,7 +35,7 @@ Orders that are still `PENDING` payment, or that fail payment, **never** produce
 |---|---|
 | Coverage | Global (every country, every channel) |
 | Idempotency key | `data.orderId` + `event.type` + `event.emittedAt` — see [Idempotency on your side](/en/events/delivery#idempotency-on-your-side) |
-| Fires more than once | No, unless re-queued or replayed — dedupe by the key above. Exception: in a [reinvoice](/en/guides/order-reinvoice), the account's fiscal integration receives another `order.completed` for the same order, with `data.reinvoice` |
+| Fires more than once | No, unless re-queued or replayed — dedupe by the key above. Exception: in a [reinvoice](/en/guides/order-reinvoice), the account's fiscal integration receives another `order.completed` for the same order, with `data.fiscalRequest.isReinvoice: true` |
 | Ordering | Not guaranteed across orders — sort by `data.createdAt` if you need it |
 | Retries | Up to 5 attempts with exponential backoff |
 
@@ -69,7 +69,7 @@ The top-level keys, in the order they appear:
 | `metadata` | `object` (often `{}`) | yes |
 | `orderLines` | `object[]` | yes |
 | `fulfillment` | `object` | yes |
-| `reinvoice` | `object \| null` | yes |
+| `fiscalRequest` | `object \| null` | yes |
 
 ## Example — based on a production payload (BR, sanitized, amounts adjusted)
 
@@ -1341,27 +1341,35 @@ async function onOrderCompleted(data) {
 }
 ```
 
-## `data.reinvoice`
+## `data.fiscalRequest`
 
-<ResponseField name="reinvoice" type="object | null">
-  **Always present.** `null` in a normal sale. It carries the block when this `order.completed` is the new invoice of a [reinvoice](/en/guides/order-reinvoice): the order already had an invoice, it was voided with a credit note and this one replaces it, with the corrected customer in `client`.
+<ResponseField name="fiscalRequest" type="object | null">
+  **Always present.** `null` in a normal sale. It carries the block when this `order.completed` is the new invoice of a [reinvoice](/en/guides/order-reinvoice): the order already had an invoice, it was voided with a credit note and this one replaces it, with the corrected customer in `client`. It is identical to the `fiscalRequest` of the `INVOICE` the [fiscal provider](/en/fiscal-providers/contract#3-7-fiscalrequest) receives.
 
-  <Expandable title="reinvoice">
+  <Expandable title="fiscalRequest">
+    <ResponseField name="documentDate" type="string">ISO-8601, in UTC and with `Z`. **The date the new invoice is issued with**: that of the sale if the order is reinvoiced on the same business day; that of the new invoice if that day is already closed. Its fiscal code (CUFE or equivalent) is computed with it.</ResponseField>
+    <ResponseField name="outOfBusinessDay" type="boolean">`true` if the business day of the sale was already closed.</ResponseField>
+    <ResponseField name="isReinvoice" type="boolean">`true`: the event is the new invoice of a reinvoice.</ResponseField>
     <ResponseField name="reason" type="string">Why the order is reinvoiced. Today, `CUSTOMER_DATA_CHANGE`. See [Reasons](/en/guides/order-reinvoice#reasons-reason).</ResponseField>
     <ResponseField name="replaces.documentNumber" type="string">Number of the invoice this one replaces.</ResponseField>
   </Expandable>
 </ResponseField>
 
 ```json
-"reinvoice": {
+"fiscalRequest": {
+  "documentDate": "2026-12-18T15:21:07.000Z",
+  "outOfBusinessDay": true,
+  "isReinvoice": true,
   "reason": "CUSTOMER_DATA_CHANGE",
   "replaces": { "documentNumber": "001-055-000001198" }
 }
 ```
 
-With `reinvoice`, the event **is neither a new sale nor a duplicate**: it carries the same `orderId` and the same `orderCode`, and the same products, payments and totals. Only the account's fiscal integration receives it; the other consumers of `order.completed` do not get a second event.
+With `isReinvoice: true`, the event **is neither a new sale nor a duplicate**: it carries the same `orderId` and the same `orderCode`, and the same products, payments and totals. Only the account's fiscal integration receives it; the other consumers of `order.completed` do not get a second event.
 
-Branch on value, not on the key's presence: `if (data.reinvoice)`.
+`data.createdAt` and `data.businessDayDate` are still those of the original sale. The new invoice is issued with `fiscalRequest.documentDate`.
+
+Branch on value, not on the key's presence: `if (data.fiscalRequest?.isReinvoice)`.
 
 ## Common pitfalls
 
@@ -1369,7 +1377,7 @@ Branch on value, not on the key's presence: `if (data.reinvoice)`.
 - **Casing is mixed in `payments.totals[]` and parts of `paymentMethods[]`.** Read both `currencyCode` and `currencyCode` defensively. The V4 builder transforms most of the snapshot but passes payment objects through.
 - **`fulfillment.delivery` may be present even for non-delivery services** with placeholder zeroes. Always branch on `fulfillment.service.code`.
 - **`client` may be a populated "FINAL_CONSUMER" placeholder** in any country — it is not `null`. Treat `govIdType === "FINAL_CONSUMER"` as anonymous for analytics.
-- **An `order.completed` with `data.reinvoice` is not another sale.** It is the new invoice of a reinvoice on the same order. See [`data.reinvoice`](#data-reinvoice).
+- **An `order.completed` with `data.fiscalRequest.isReinvoice: true` is not another sale.** It is the new invoice of a reinvoice on the same order. See [`data.fiscalRequest`](#data-fiscalrequest).
 - **`event.id` is the flow execution ID, not the order ID.** Do not dedupe by it: it changes on every re-queue. Use the domain key `data.orderId` + `event.type` + `event.emittedAt` (see [Idempotency on your side](/en/events/delivery#idempotency-on-your-side)), and `orderId` for business key.
 - **Multi-tenant routing.** Use `store.account.uid`, `store.vendor.uid`, and `store.code` to route to the right tenant in your system, even though Fire already scopes the flow on its side.
 

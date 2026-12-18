@@ -183,7 +183,7 @@ Check it with `if (data.cancellation.fiscal)`.
       Optional free-text note. **Always present** — `null` when none.
     </ResponseField>
     <ResponseField name="cancellationSource" type="string">
-      Where the cancellation originated: `backoffice` or `adapter`. `REINVOICE` when the event is the credit note of a [reinvoice](/en/guides/order-reinvoice): in that case the order was not cancelled. See [`data.reinvoice`](#data-reinvoice).
+      Where the cancellation originated: `backoffice` or `adapter`. `REINVOICE` when the event is the credit note of a [reinvoice](/en/guides/order-reinvoice): in that case the order was not cancelled. See [`data.fiscalRequest`](#data-fiscalrequest).
     </ResponseField>
     <ResponseField name="fiscal" type="object">
       **Present only when the order had an authorized document** with a provider id. Carries `status` (`authorized`, or `cancelling` if an annulment was already in flight) and `authority` — see [The fiscal block](#the-fiscal-block). On this event it does **not** carry `history`, `compensates`, `countryCode`, `providerCode` or `occurredAt`; those arrive with `order.reversed`.
@@ -191,22 +191,51 @@ Check it with `if (data.cancellation.fiscal)`.
   </Expandable>
 </ResponseField>
 
-## `data.reinvoice`
+## `data.fiscalRequest`
 
-<ResponseField name="reinvoice" type="object | null">
-  **Always present.** `null` in a cancellation. It carries the block when this `order.cancelled` is the credit note of a [reinvoice](/en/guides/order-reinvoice).
+<ResponseField name="fiscalRequest" type="object | null">
+  **Always present.** It says which date the credit note is issued with and whether this event is part of a [reinvoice](/en/guides/order-reinvoice). `null` if the sale was never invoiced. It is identical to the `fiscalRequest` of the `CANCEL` the [fiscal provider](/en/fiscal-providers/contract#3-7-fiscalrequest) receives.
 
-  <Expandable title="reinvoice">
-    <ResponseField name="reason" type="string">Why the order is reinvoiced. Today, `CUSTOMER_DATA_CHANGE`. See [Reasons](/en/guides/order-reinvoice#reasons-reason).</ResponseField>
-    <ResponseField name="replaces.documentNumber" type="string">Number of the invoice that is voided and replaced.</ResponseField>
+  <Expandable title="fiscalRequest">
+    <ResponseField name="documentDate" type="string">ISO-8601, in UTC and with `Z`. **The date the credit note is issued with.** Its fiscal code (CUFE or equivalent) is computed with it.</ResponseField>
+    <ResponseField name="outOfBusinessDay" type="boolean">`true` if the business day of the sale was already closed.</ResponseField>
+    <ResponseField name="isReinvoice" type="boolean">`true` when this `order.cancelled` is the credit note of a reinvoice. `false` in a cancellation.</ResponseField>
+    <ResponseField name="reason" type="string | null">Why the order is reinvoiced. Today, `CUSTOMER_DATA_CHANGE`. See [Reasons](/en/guides/order-reinvoice#reasons-reason). `null` in a cancellation.</ResponseField>
+    <ResponseField name="replaces" type="object | null">`{ documentNumber }`: the invoice that is voided and replaced. `null` in a cancellation.</ResponseField>
   </Expandable>
 </ResponseField>
 
+| Case | `documentDate` | `outOfBusinessDay` | `isReinvoice` | `reason` / `replaces` |
+|---|---|---|---|---|
+| Cancellation, same business day | That of the sale | `false` | `false` | `null` / `null` |
+| Cancellation, day already closed | That of the cancellation | `true` | `false` | `null` / `null` |
+| Reinvoice, same business day | That of the sale | `false` | `true` | `"CUSTOMER_DATA_CHANGE"` / `{ "documentNumber": "<replaced invoice>" }` |
+| Reinvoice, day already closed | That of the credit note | `true` | `true` | Same as above |
+
+A sale from 16 December cancelled on the 18th, with that business day already closed:
+
+```json
+"businessDayDate": "2026-12-16",
+"createdAt": "2026-12-16T22:14:09.000Z",
+"fiscalRequest": {
+  "documentDate": "2026-12-18T19:02:23.338Z",
+  "outOfBusinessDay": true,
+  "isReinvoice": false,
+  "reason": null,
+  "replaces": null
+}
+```
+
+- **`data.createdAt` and `data.businessDayDate` are always those of the original sale.** The date of the credit note is `fiscalRequest.documentDate`.
+- **A retry on the same day repeats the `documentDate`** of the previous attempt. On another day it carries the new date.
+- **Each block says a different thing.** `fiscalRequest` is what Fire requests. [`fiscalRepresentation`](#data-fiscalrepresentation) is what the provider returned: number, code and QR. [`cancellation`](#data-cancellation-reference) is who cancelled the order, when and why.
+- The numbering body and the event of the same case are side by side in the [fiscal provider contract](/en/fiscal-providers/contract#3-7-fiscalrequest).
+
 <Warning>
-  **With `reinvoice`, the order was not cancelled.** The event carries `status: "CANCELLED"` and the `cancellation` block (with `cancellationSource: "REINVOICE"`) because it is the same event a credit note is issued with. The sale stays alive: an [`order.completed`](/en/events/order-completed#data-reinvoice) with the new invoice comes next and `order.reversed` does not fire. Only the account's fiscal integration receives it.
+  **With `isReinvoice: true`, the order was not cancelled.** The event carries `status: "CANCELLED"` and the `cancellation` block (with `cancellationSource: "REINVOICE"`) because it is the same event a credit note is issued with. The sale stays alive: an [`order.completed`](/en/events/order-completed#data-fiscalrequest) with the new invoice comes next and `order.reversed` does not fire. Only the account's fiscal integration receives it.
 </Warning>
 
-Branch on value, not on the key's presence: `if (data.reinvoice)`.
+Branch on `isReinvoice`, not on the presence of the block: `if (data.fiscalRequest?.isReinvoice)`.
 
 <FiscalEventBlock />
 
@@ -261,7 +290,8 @@ async function onOrderCancelled(data) {
 - **`cancellation.fiscal` is the document before the annulment.** For the authority's confirmation, listen for [`order.reversed`](/en/events/order-reversed).
 - **Absent, not `null`.** Test the key's presence; do not compare to `null`.
 - **`order.cancelled` is not a refund.** The refund, if any, is initiated by the channel or processor.
-- **An `order.cancelled` with `data.reinvoice` does not close the order.** It is the credit note of a reinvoice; the sale stays alive. See [`data.reinvoice`](#data-reinvoice).
+- **An `order.cancelled` with `data.fiscalRequest.isReinvoice: true` does not close the order.** It is the credit note of a reinvoice; the sale stays alive. See [`data.fiscalRequest`](#data-fiscalrequest).
+- **The date of the credit note is not `createdAt`.** It is `fiscalRequest.documentDate`; `createdAt` and `businessDayDate` are those of the original sale.
 - **Don't assume `order.completed` arrived first.** Tolerate an `order.cancelled` for an order you don't know yet.
 
 ## Related events

@@ -325,7 +325,9 @@ cancellation issues a new document and needs the same data as the issuance.
 looking up the issuance with the same `orderCode` — which is its own idempotency key, already
 indexed.
 
-**It voids the current invoice.** The order's current invoice is the last one not voided. If the order was [reinvoiced](#3-7-reinvoicing), it is the new invoice, not the first one.
+**It voids the current invoice.** The order's current invoice is the last one not voided. If the order was [reinvoiced](#reinvoicing), it is the new invoice, not the first one.
+
+**It carries the `fiscalRequest` block**, with the date the credit note is issued with. See [3.7](#3-7-fiscalrequest).
 
 ### 3.3 Fields
 
@@ -333,8 +335,8 @@ indexed.
 |---|---|---|
 | `country` | yes | ISO 3166-1 alpha-2. Routes to the country's fiscal system |
 | `operation` | yes | `INVOICE` · `CANCEL` · `REVERSE` (future) |
-| `businessDayDate` | yes | `YYYY-MM-DD`. **Business day of the sale**, local to the country. Not the authority's authorization date nor a UTC timestamp |
-| `createdAt` | yes | ISO-8601, **always UTC, always with `Z`**. When the order was created. It does not replace `businessDayDate`: that one is the accounting day the document is issued under, this one is the wall-clock moment the sale happened, and for a late-night sale they differ. We normalize to UTC before sending, so you never have to interpret time zones |
+| `businessDayDate` | yes | `YYYY-MM-DD`. **Business day of the sale**, local to the country. Not the authority's authorization date nor a UTC timestamp. Always that of the original sale, also on a `CANCEL` and in a reinvoice |
+| `createdAt` | yes | ISO-8601, **always UTC, always with `Z`**. When the order was created. It does not replace `businessDayDate`: that one is the accounting day the document is issued under, this one is the wall-clock moment the sale happened, and for a late-night sale they differ. We normalize to UTC before sending, so you never have to interpret time zones. Always that of the original sale: the date a credit note or a replacement invoice is issued with goes in `fiscalRequest.documentDate` |
 | `orderCode` | yes | Sale code. Part of the idempotency key |
 | `store.code` | yes | The business's store code |
 | `store.storeFiscalConfig.govIdType` | yes | Identification type of **whoever issues** (`RUC`, `CNPJ`, `NIT`…) |
@@ -351,7 +353,7 @@ indexed.
 | `client.billingInformation.locationInfo` | no | **Recipient city and country**: `{ city, country }`, each `{ uid, code, name }` from the [cities catalog](/en/api-reference/list-cities). Present when the point of sale sends it, whether the point of sale or the injection requests the number. Never present for a final consumer |
 | `totals` | no | **What was charged**, with the tax breakdown. Amounts are **integers in a string, ×10,000** — the same scale as the order event. Percentages are NOT scaled. See [3.5](#3-5-client-and-totals-—-what-comes-from-the-sale) |
 | `metadata` | no | Key-value **of the sale**. Opaque |
-| `reinvoice` | no | Only in a [reinvoice](#3-7-reinvoicing), on `CANCEL` and `INVOICE`: `{ reason, replaces: { documentNumber } }`. In a normal sale or cancellation it is **not sent** |
+| `fiscalRequest` | no | Which date the document is issued with and whether it is part of a reinvoice: `{ documentDate, outOfBusinessDay, isReinvoice, reason, replaces }`. Sent on every `CANCEL` and on the `INVOICE` of a reinvoice. On the `INVOICE` of a normal sale it is **not sent**. See [3.7](#3-7-fiscalrequest) |
 
 **Empty fields are omitted.** We never send `""`. An absent field means "not configured"; an
 empty string must not be read as a valid value.
@@ -833,15 +835,152 @@ vendor's configuration. The body then adds these blocks, in **the same shape as 
 - **The void** carries the same detail as the invoice.
 - Without the option, the body is exactly the same as always.
 
-### 3.7 Reinvoicing
+### 3.7 `fiscalRequest`
+
+It says **which date the document is issued with** and whether it is part of a reinvoice. It goes at
+the root of the body, on v1 and on v2, and arrives **identical** in `data.fiscalRequest` of the
+event the issuer receives.
+
+```json
+"fiscalRequest": {
+  "documentDate": "2026-12-18T19:02:23.338Z",
+  "outOfBusinessDay": true,
+  "isReinvoice": false,
+  "reason": null,
+  "replaces": null
+}
+```
+
+| Field | Type | What it is |
+|---|---|---|
+| `documentDate` | string | ISO-8601, in UTC and with `Z`. **The date the document is issued with** |
+| `outOfBusinessDay` | boolean | `true` if the business day of the sale was already closed |
+| `isReinvoice` | boolean | `true` if the document is part of a [reinvoice](#reinvoicing) |
+| `reason` | string \| null | Why the order is reinvoiced. `null` if it is not a reinvoice |
+| `replaces` | object \| null | `{ documentNumber }`: the invoice that is voided and replaced. `null` if it is not a reinvoice |
+
+**When it is sent**
+
+| Operation | `fiscalRequest` |
+|---|---|
+| `INVOICE` of a normal sale | Not sent. The body is the usual one and the document is issued with the date of the sale |
+| `CANCEL` | Always |
+| `INVOICE` of a reinvoice | Always |
+
+**Which values it carries**
+
+| Case | `documentDate` | `outOfBusinessDay` | `isReinvoice` | `reason` / `replaces` |
+|---|---|---|---|---|
+| Cancellation, same business day | That of the sale | `false` | `false` | `null` / `null` |
+| Cancellation, day already closed | That of the cancellation | `true` | `false` | `null` / `null` |
+| Reinvoice, same business day | That of the sale | `false` | `true` | `"CUSTOMER_DATA_CHANGE"` / `{ "documentNumber": "<replaced invoice>" }` |
+| Reinvoice, day already closed | That of each document: one for the credit note and another for the new invoice | `true` | `true` | Same as above |
+
+**Rules**
+
+- **Issue the document with `documentDate`** and compute its fiscal code (CUFE or equivalent) with
+  it. The numbering body and the event carry the same date, so the code matches on both sides.
+- **`createdAt` and `businessDayDate` are always those of the original sale**, on the numbering
+  body and on the event, in every case. They are never the date of the credit note.
+- **A retry on the same day repeats the `documentDate`** of the previous attempt. On another day it carries the new date.
+- **Each block says a different thing.** `fiscalRequest` is what FIRE requests. On the event,
+  `fiscalRepresentation` is what the provider returned (number, code, QR) and `cancellation` is who
+  cancelled the order, when and why.
+
+**Example: cancellation with the day already closed.** The sale is from 16 December and it is
+cancelled on the 18th, with that business day already closed. `businessDayDate` and `createdAt` are
+still those of the sale; the credit note is issued with `documentDate`. The event summarizes the
+blocks that do not change.
+
+<Tabs>
+  <Tab title="Numbering: CANCEL">
+    ```json {4-5,23-29}
+    {
+      "country": "EC",
+      "operation": "CANCEL",
+      "businessDayDate": "2026-12-16",
+      "createdAt": "2026-12-16T22:14:09.000Z",
+      "orderCode": "B4K9-1057",
+      "store": {
+        "code": "T001",
+        "storeFiscalConfig": { "govIdType": "RUC", "govIdNumber": "1790000000001", "metadata": {} }
+      },
+      "device": { "uid": "E319813889EC65D1", "name": "POS 1" },
+      "client": { "govIdType": "CI", "govIdNumber": "1102071809", "name": "Maria", "lastName": "Torre" },
+      "totals": [
+        {
+          "currencyCode": "USD",
+          "total": "100000",
+          "subtotalWithoutTaxes": "87000",
+          "taxValue": "13000",
+          "taxes": [{ "name": "IVA", "base": "87000", "rate": "0.15", "amount": "13000" }]
+        }
+      ],
+      "metadata": {},
+      "fiscalRequest": {
+        "documentDate": "2026-12-18T19:02:23.338Z",
+        "outOfBusinessDay": true,
+        "isReinvoice": false,
+        "reason": null,
+        "replaces": null
+      }
+    }
+    ```
+
+    It responds with credit note `001-056-000000214`.
+  </Tab>
+  <Tab title="Event: order.cancelled">
+    ```json {11-12,15-21}
+    {
+      "event": {
+        "id": "0f6c2b1e-5d1a-4a55-9a0e-7b1f2c3d4e5f",
+        "type": "order.cancelled",
+        "emittedAt": "2026-12-18T19:02:24.120Z",
+        "createdAt": "2026-12-18T19:02:24.480Z"
+      },
+      "data": {
+        "orderId": "9d2f6c1a-3b7e-4c58-a1d4-5e6f7a8b9c0d",
+        "orderCode": "B4K9-1057",
+        "businessDayDate": "2026-12-16",
+        "createdAt": "2026-12-16T22:14:09.000Z",
+        "status": "CANCELLED",
+        "paymentStatus": "SUCCEEDED",
+        "fiscalRequest": {
+          "documentDate": "2026-12-18T19:02:23.338Z",
+          "outOfBusinessDay": true,
+          "isReinvoice": false,
+          "reason": null,
+          "replaces": null
+        },
+        "fiscalRepresentation": { "documentType": "CREDIT_NOTE", "documentNumber": "001-056-000000214" },
+        "cancellation": {
+          "cancellationId": "5b1e7c42-8a90-4f3d-b6c1-2e4d6f8a0b1c",
+          "cancelledAt": "2026-12-18T19:02:21.905Z",
+          "cancelledBy": "4fadc5f3-d9da-4756-978d-5a8cffc25d40",
+          "cancellationType": "OTHER",
+          "cancellationGroup": "Other",
+          "cancellationReason": "Customer requested cancellation",
+          "cancellationNote": null,
+          "cancellationSource": "backoffice"
+        }
+      }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+#### Reinvoicing
 
 When an account corrects the customer data of a sale that was already invoiced, FIREPOS voids the
 current invoice with a credit note and requests a new invoice, on the **same order** and with the
-**same `orderCode`**. They are the two usual operations, `CANCEL` and then `INVOICE`, with one more
-field at the root of the body:
+**same `orderCode`**. They are the two usual operations, `CANCEL` and then `INVOICE`, both with
+`fiscalRequest.isReinvoice: true`:
 
 ```json
-"reinvoice": {
+"fiscalRequest": {
+  "documentDate": "2026-12-16T17:41:00.000Z",
+  "outOfBusinessDay": false,
+  "isReinvoice": true,
   "reason": "CUSTOMER_DATA_CHANGE",
   "replaces": { "documentNumber": "001-055-000001198" }
 }
@@ -849,14 +988,14 @@ field at the root of the body:
 
 | Field | What it is |
 |---|---|
-| `reinvoice.reason` | Why the order is reinvoiced. Reasons are published one by one in [Reinvoicing](/en/guides/order-reinvoice#reasons-reason) |
-| `reinvoice.replaces.documentNumber` | The `documentNumber` of the invoice that is voided and replaced. It is the same on the `CANCEL` and on the `INVOICE` |
+| `fiscalRequest.reason` | Why the order is reinvoiced. Reasons are published one by one in [Reinvoicing](/en/guides/order-reinvoice#reasons-reason) |
+| `fiscalRequest.replaces.documentNumber` | The `documentNumber` of the invoice that is voided and replaced. It is the same on the `CANCEL` and on the `INVOICE` |
 
-- **It is optional and additive.** It travels only in a reinvoice. In a normal sale or cancellation
-  the field is not sent and the body is identical to the usual one.
-- **It goes at the root of the body**, not inside `metadata`, on v1 and on v2.
+- **`reason` and `replaces` are the same on the `CANCEL` and on the `INVOICE`.** `documentDate` is
+  that of each document: with the day already closed, the credit note and the new invoice each
+  carry their own.
 - **`client` travels whole, as always**: the previous customer on the `CANCEL` and the corrected one
-  on the `INVOICE`. The `reinvoice` block carries no customer data.
+  on the `INVOICE`. The `fiscalRequest` block carries no customer data.
 - `businessDayDate`, `createdAt`, `device`, `totals` and the detail are those of the original sale.
 
 **The two rules the provider follows:**
@@ -865,8 +1004,8 @@ field at the root of the body:
    one credit note, so the idempotency of `CANCEL` is per invoice it voids. Example: the order had
    invoice `…1198`, it was reinvoiced and now has `…1240`. A later `CANCEL` voids `…1240` and returns
    another credit note; it does not return the one for `…1198`. This also holds for a `CANCEL`
-   without `reinvoice`: cancelling an order that was already reinvoiced voids the new invoice.
-2. **`INVOICE` with `reinvoice.replaces` is a new invoice**, replacing the one named by
+   with `isReinvoice: false`: cancelling an order that was already reinvoiced voids the new invoice.
+2. **`INVOICE` with `fiscalRequest.replaces` is a new invoice**, replacing the one named by
    `replaces.documentNumber`. It is not a duplicate of the first: it returns a new number. Repeating
    the same request, with the same `replaces.documentNumber`, returns the same document with
    `"reused": true`.
@@ -885,8 +1024,8 @@ another sequential. It is the same key FIRE uses on its side, so a clash is dete
 at once.
 
 **On a reinvoiced order the triple is not enough**: the same order has more than one invoice and
-may have more than one credit note. `INVOICE` adds `reinvoice.replaces.documentNumber` to the key,
-and `CANCEL` is identified by the invoice it voids. See [3.7](#3-7-reinvoicing).
+may have more than one credit note. `INVOICE` adds `fiscalRequest.replaces.documentNumber` to the
+key, and `CANCEL` is identified by the invoice it voids. See [Reinvoicing](#reinvoicing).
 
 ---
 

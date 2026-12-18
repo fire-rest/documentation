@@ -183,7 +183,7 @@ Compruébalo con `if (data.cancellation.fiscal)`.
       Nota opcional en texto libre. **Siempre presente** — `null` si no hay.
     </ResponseField>
     <ResponseField name="cancellationSource" type="string">
-      Dónde se originó la cancelación: `backoffice` o `adapter`. `REINVOICE` cuando el evento es la nota de crédito de una [refacturación](/es/guides/order-reinvoice): en ese caso la orden no se canceló. Ver [`data.reinvoice`](#data-reinvoice).
+      Dónde se originó la cancelación: `backoffice` o `adapter`. `REINVOICE` cuando el evento es la nota de crédito de una [refacturación](/es/guides/order-reinvoice): en ese caso la orden no se canceló. Ver [`data.fiscalRequest`](#data-fiscalrequest).
     </ResponseField>
     <ResponseField name="fiscal" type="object">
       **Presente solo cuando la orden tenía un documento autorizado** con id de proveedor. Lleva `status` (`authorized`, o `cancelling` si ya había una anulación en curso) y `authority` — ver [El bloque fiscal](#el-bloque-fiscal). En este evento **no** lleva `history`, `compensates`, `countryCode`, `providerCode` ni `occurredAt`; esos llegan con `order.reversed`.
@@ -191,22 +191,51 @@ Compruébalo con `if (data.cancellation.fiscal)`.
   </Expandable>
 </ResponseField>
 
-## `data.reinvoice`
+## `data.fiscalRequest`
 
-<ResponseField name="reinvoice" type="object | null">
-  **Siempre presente.** `null` en una cancelación. Trae el bloque cuando este `order.cancelled` es la nota de crédito de una [refacturación](/es/guides/order-reinvoice).
+<ResponseField name="fiscalRequest" type="object | null">
+  **Siempre presente.** Dice con qué fecha se emite la nota de crédito y si este evento es parte de una [refacturación](/es/guides/order-reinvoice). `null` si la venta nunca se facturó. Es idéntico al `fiscalRequest` del `CANCEL` que recibe el [proveedor fiscal](/es/fiscal-providers/contract#3-7-fiscalrequest).
 
-  <Expandable title="reinvoice">
-    <ResponseField name="reason" type="string">Por qué se refactura. Hoy, `CUSTOMER_DATA_CHANGE`. Ver [Motivos](/es/guides/order-reinvoice#motivos-reason).</ResponseField>
-    <ResponseField name="replaces.documentNumber" type="string">Número de la factura que se anula y se reemplaza.</ResponseField>
+  <Expandable title="fiscalRequest">
+    <ResponseField name="documentDate" type="string">ISO-8601, en UTC y con `Z`. **La fecha con que se emite la nota de crédito.** Con ella se calcula su código fiscal (CUFE o equivalente).</ResponseField>
+    <ResponseField name="outOfBusinessDay" type="boolean">`true` si el día de negocio de la venta ya estaba cerrado.</ResponseField>
+    <ResponseField name="isReinvoice" type="boolean">`true` cuando este `order.cancelled` es la nota de crédito de una refacturación. `false` en una cancelación.</ResponseField>
+    <ResponseField name="reason" type="string | null">Por qué se refactura. Hoy, `CUSTOMER_DATA_CHANGE`. Ver [Motivos](/es/guides/order-reinvoice#motivos-reason). `null` en una cancelación.</ResponseField>
+    <ResponseField name="replaces" type="object | null">`{ documentNumber }`: la factura que se anula y se reemplaza. `null` en una cancelación.</ResponseField>
   </Expandable>
 </ResponseField>
 
+| Caso | `documentDate` | `outOfBusinessDay` | `isReinvoice` | `reason` / `replaces` |
+|---|---|---|---|---|
+| Cancelación, mismo día de negocio | La de la venta | `false` | `false` | `null` / `null` |
+| Cancelación, día ya cerrado | La de la cancelación | `true` | `false` | `null` / `null` |
+| Refacturación, mismo día de negocio | La de la venta | `false` | `true` | `"CUSTOMER_DATA_CHANGE"` / `{ "documentNumber": "<factura reemplazada>" }` |
+| Refacturación, día ya cerrado | La de la nota de crédito | `true` | `true` | Igual que arriba |
+
+Una venta del 16 de diciembre que se cancela el 18, con ese día de negocio ya cerrado:
+
+```json
+"businessDayDate": "2026-12-16",
+"createdAt": "2026-12-16T22:14:09.000Z",
+"fiscalRequest": {
+  "documentDate": "2026-12-18T19:02:23.338Z",
+  "outOfBusinessDay": true,
+  "isReinvoice": false,
+  "reason": null,
+  "replaces": null
+}
+```
+
+- **`data.createdAt` y `data.businessDayDate` son siempre los de la venta original.** La fecha de la nota de crédito es `fiscalRequest.documentDate`.
+- **Un reintento del mismo día repite el `documentDate`** del intento anterior. Otro día lleva la fecha nueva.
+- **Cada bloque dice una cosa distinta.** `fiscalRequest` es lo que Fire pide. [`fiscalRepresentation`](#data-fiscalrepresentation) es lo que el proveedor devolvió: número, código y QR. [`cancellation`](#referencia-de-data-cancellation) es quién canceló la orden, cuándo y por qué.
+- El cuerpo de numeración y el evento del mismo caso están lado a lado en el [contrato del proveedor fiscal](/es/fiscal-providers/contract#3-7-fiscalrequest).
+
 <Warning>
-  **Con `reinvoice`, la orden no se canceló.** El evento lleva `status: "CANCELLED"` y el bloque `cancellation` (con `cancellationSource: "REINVOICE"`) porque es el mismo evento con el que se emite una nota de crédito. La venta sigue viva: después llega un [`order.completed`](/es/events/order-completed#data-reinvoice) con la factura nueva y no sale `order.reversed`. Solo lo recibe la integración fiscal de la cuenta.
+  **Con `isReinvoice: true`, la orden no se canceló.** El evento lleva `status: "CANCELLED"` y el bloque `cancellation` (con `cancellationSource: "REINVOICE"`) porque es el mismo evento con el que se emite una nota de crédito. La venta sigue viva: después llega un [`order.completed`](/es/events/order-completed#data-fiscalrequest) con la factura nueva y no sale `order.reversed`. Solo lo recibe la integración fiscal de la cuenta.
 </Warning>
 
-Ramifica por valor, no por presencia de la clave: `if (data.reinvoice)`.
+Ramifica por `isReinvoice`, no por la presencia del bloque: `if (data.fiscalRequest?.isReinvoice)`.
 
 <FiscalEventBlock />
 
@@ -261,7 +290,8 @@ async function onOrderCancelled(data) {
 - **`cancellation.fiscal` es el documento antes de la anulación.** Para la confirmación de la autoridad, escucha [`order.reversed`](/es/events/order-reversed).
 - **Ausente, no `null`.** Verifica la presencia de la clave; no compares contra `null`.
 - **`order.cancelled` no es un refund.** El refund, si lo hay, lo inicia el canal o el procesador.
-- **Un `order.cancelled` con `data.reinvoice` no cierra la orden.** Es la nota de crédito de una refacturación; la venta sigue viva. Ver [`data.reinvoice`](#data-reinvoice).
+- **Un `order.cancelled` con `data.fiscalRequest.isReinvoice: true` no cierra la orden.** Es la nota de crédito de una refacturación; la venta sigue viva. Ver [`data.fiscalRequest`](#data-fiscalrequest).
+- **La fecha de la nota de crédito no es `createdAt`.** Es `fiscalRequest.documentDate`; `createdAt` y `businessDayDate` son los de la venta original.
 - **No asumas que `order.completed` llegó primero.** Tolera un `order.cancelled` de una orden que aún no conoces.
 
 ## Eventos relacionados
