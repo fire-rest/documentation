@@ -13,8 +13,10 @@ e o Fire calcula os totais. Os descontos têm **exatamente duas formas**, descri
 Esta é a **versão 2** de criar pedido. A [v1](/pt/api-reference/create-order) continua vigente, com o
 seu próprio corpo em camelCase. As duas terminam no mesmo lugar: **a mesma venda é gravada do mesmo
 jeito** pela v1 e pela v2 — linhas, totais, impostos, descontos, frete, cobranças, pagamentos,
-faturamento e metadata. A única diferença declarada é a data da venda: o contrato não traz data,
-então o Fire a define ao receber o pedido.
+faturamento e metadata. Há duas diferenças declaradas. A data da venda: o contrato não traz data,
+então o Fire a define ao receber o pedido. E o centavo do imposto de uma linha (veja
+[O que você vê depois](#o-que-você-vê-depois)). Além disso, a entrada do PDV do Fire grava alguns
+dados como o caixa faz hoje (veja [Duas entradas, um contrato](#duas-entradas-um-contrato)).
 
 O corpo vai em snake_case. O canal (`channel.code`) não é validado contra nenhuma lista, como na v1.
 O corpo de [Injetar pedido](/pt/api-reference/orders) (camelCase, envolvido em `data`) não é aceito
@@ -32,14 +34,30 @@ documento fiscal e [eventos](/pt/events/overview).
 | `POST /api/v2/pos/orders` | Só o PDV do Fire (FIREPOS) | O token do turno aberto no PDV, não uma API key |
 
 As duas recebem **o mesmo corpo**, aplicam as mesmas regras e dão **as mesmas respostas**. Muda de
-onde vêm a conta, a loja e o cliente:
+onde vêm a conta, a loja, o cliente e a moeda:
 
 | | `/api/v2/external/orders` | `/api/v2/pos/orders` |
 |---|---|---|
 | Conta | A do vendor da sua API key | A do turno |
-| Loja | A de `store.code` e `store.vendor_uid` | A do turno: `store.code` e `store.vendor_uid` têm que ser os dessa loja. Sem `store.code`, `400` com `code: STORE_CODE_REQUIRED`; com outro código ou vendor, `403` com `code: STORE_CODE_MISMATCH` ou `STORE_VENDOR_MISMATCH` |
-| Cliente | Um header de cliente ou `customer.uid` (veja [Identidade do cliente](#identidade-do-cliente)) | O PDV: o Fire usa o terminal do turno. `customer.uid` e os headers de cliente não são lidos |
-| Moeda | A do país do vendor no Fire | A mesma |
+| Loja | A de `store.code` e `store.vendor_uid`. `store.vendor_uid` tem que ser da conta da sua API key; senão, `403` `FORBIDDEN` | A do turno: `store.code` e `store.vendor_uid` têm que ser os dessa loja. Sem `store.code`, `400` com `code: STORE_CODE_REQUIRED`; com outro código ou vendor, `403` com `code: STORE_CODE_MISMATCH` ou `STORE_VENDOR_MISMATCH` |
+| Cliente | Um header de cliente ou `customer.uid` (veja [Identidade do cliente](#identidade-do-cliente)) | `customer.uid`. Se vier vazio ou for `CONSUMIDOR_FINAL`, o Fire usa o terminal do turno. Os headers de cliente não são lidos |
+| Moeda e regras de país | As do país do vendor da sua API key, não as de `store.vendor_uid` | As do país do vendor do turno |
+
+A entrada do PDV do Fire grava alguns dados do pagamento e do cliente como o caixa grava hoje, e os
+lista em `warnings` quando chegam com dado. Um terceiro (`/api/v2/external/orders`) grava tudo o
+que envia.
+
+| Dado | O que `/api/v2/pos/orders` grava |
+|---|---|
+| `details.reference_number` | Nada: a referência do pagamento fica vazia |
+| `payment_methods[].metadata` | Só as chaves da moeda estrangeira e do imposto sobre o pagamento (`tendered_currency`, `tendered_amount`, `exchange_rate`, `exchange_rate_date`, `payment_tax`), `external_payment_method_id` e as de dois processadores de pagamento. As demais não |
+| `details.payment_method_code` | Nada. Um valor que não cumpre a forma é removido em vez de rejeitar a venda |
+| `details.card.card_country` | Só se o cartão traz algum dado (`mask`, `bin`, `last_four_digits`, `brand`, `external_card_brand_id`, `holder`) |
+| `device.platform` | Nada |
+| `billing.phone`, `billing.address` | O telefone do cliente no lugar do de faturamento; o endereço, vazio |
+| `customer.external_id`, `billing.external_id` | Nada |
+| `customer.gov_id_type`, `customer.gov_id_number` | Não são usados: o documento vem só de `billing`. Não aparecem em `warnings` |
+| `details.processor`, no Brasil | O `method` do pagamento |
 
 ## Autenticação
 
@@ -48,7 +66,10 @@ onde vêm a conta, a loja e o cliente:
 <ParamField header="x-api-key" type="string" required>
   Sua API key do Fire com escopo `orders:write`. Também é aceito `Authorization: Bearer <api_key>`.
   A key **deve estar associada a um vendor**: a conta do pedido vem desse vendor. Uma key sem vendor
-  é rejeitada com `403`. Não é preciso enviar o header `account`; se chegar, é ignorado. Guarde a key
+  é rejeitada com `403`. Não é preciso enviar o header `account`; se chegar, é ignorado.
+  A moeda do pedido e as regras de país (por exemplo, se a venda é gravada como do Brasil) também
+  vêm desse vendor, não de `store.vendor_uid`. Use uma API key por vendor: com a key de um país, não
+  envie vendas de lojas de outro. Guarde a key
   no seu servidor e chame a partir dele: não a coloque no código de um app, de uma web ou de um
   equipamento da loja.
 </ParamField>
@@ -89,13 +110,29 @@ Se não chegar nenhum id, ou chegarem os dois headers, o pedido é rejeitado com
 | Tipo | **Texto** (`"83.30"`). Nos preços e em `payment_methods[].total`, um número JSON recebe `400` `VALIDATION_ERROR` |
 | Escala | Unidades da moeda (`"83.30"`), não centavos |
 | Decimais | O Fire calcula com **4** decimais. Um valor com mais não é rejeitado: é arredondado para 4. As linhas e os totais são gravados com 2 decimais, ou com a unidade do [arredondamento de valores](#o-que-você-vê-depois) da sua conta |
-| Sinal | `discounts[]`, `shipping_cost[]`, `extra_charges[]`, `customer_cash_amount` e `change_amount` não aceitam negativos (`400`). Nos preços, só um modificador que subtrai leva `net_price`, `subtotal_before_taxes` e `gross_price` negativos |
+| Sinal | `discounts[]`, `shipping_cost[]`, `extra_charges[]` (exceto uma cobrança `ROUNDING`), `customer_cash_amount` e `change_amount` não aceitam negativos (`400`). Nos preços, só um modificador que subtrai leva `net_price`, `subtotal_before_taxes` e `gross_price` negativos |
 | Vazio | `null` não é aceito em um valor obrigatório. Nos preços, `""` é lido como `0`; em `discounts[]`, `shipping_cost[]` e `extra_charges[]`, `""` recebe `400`. `customer_cash_amount` e `change_amount` vazios valem `0` |
-| Quantidade | Texto de inteiro positivo (`"2"`). Uma quantidade com decimais não é rejeitada: o Fire a grava arredondada para inteiro. Envie sempre inteiros. Uma quantidade que arredonda para `0` ou menos recebe `400` |
+| Quantidade | Texto de inteiro positivo (`"2"`). Uma quantidade com decimais não é rejeitada: o Fire calcula os totais com a quantidade decimal e grava a quantidade arredondada para inteiro, então a quantidade gravada não fecha com os totais. Envie sempre inteiros. Uma quantidade que arredonda para `0` ou menos recebe `400` |
 
 Alguns campos eram enviados como número no formato anterior: `taxes[].base`, `taxes[].amount`,
 `extra_charges[].rate` e, na metadata do pagamento, `tendered_amount`, `exchange_rate` e
 `payment_tax`. O Fire aceita número ou texto neles; envie-os como texto.
+
+## Limites
+
+Limites de forma. Passar de um recebe `400` `VALIDATION_ERROR` com `details[]`.
+
+| Campo | Limite |
+|---|---|
+| `order_lines` | Pelo menos 1 |
+| `price.unit_price` | Pelo menos 1 elemento por linha e por modificador |
+| `modifier_groups[].uid`, `modifier_groups[].description` | Não vazios |
+| `discounts[]` (desconto no total) | Até 10. `code` de 1 a 100 caracteres; `description` até 500; cada valor até 20 caracteres |
+| `shipping_cost[]` | No máximo 1. `description` até 500 caracteres; cada valor até 20 |
+| `extra_charges[]` | Até 10, e no máximo um `ROUNDING`. `total` até 20 caracteres; `rate` como texto, até 12 |
+| `device.platform` | Até 50 caracteres |
+| `details.payment_method_code` | Até 50 caracteres |
+| `extra_charges[].code` | Não vazio se enviado |
 
 ## Corpo
 
@@ -113,14 +150,15 @@ de um objeto, `required` vale quando você envia esse objeto.
   Código único do pedido no seu sistema. É **o id do pedido**: o Fire o grava como id externo
   (`external_order_id` na resposta) e como código do pedido, e com ele detecta duplicados — se já
   existir um pedido com esse código para o seu vendor, a resposta é `409`. Reenvie uma venda sempre com
-  o mesmo `order_code`. Exemplo: `"BR-K000-05-1793063248"`. Sem ele, ou com `""`, a resposta é `400`
-  `VALIDATION_ERROR`.
+  o mesmo `order_code`. Exemplo: `"BR-K000-05-1793063248"`. Sem ele, a resposta é `400`
+  `VALIDATION_ERROR` com `message: "orderCode is required and must be a non-empty string"` e sem
+  `details[]`. Com `""`, `400` `VALIDATION_ERROR` com `details[]` (`order_code is required`).
 </ParamField>
 
 <ParamField body="currency_code" type="string">
   <Tip>Novo no contrato de pedidos do Fire.</Tip>
   Moeda do pedido: três letras maiúsculas (`USD`, `BRL`) ou `Points`. Opcional. A moeda do pedido é a
-  do país do vendor no Fire. Se o país não tiver uma, o Fire usa a do primeiro preço
+  do país do vendor da sua API key (em `/api/v2/pos/orders`, a do vendor do turno). Se o país não tiver uma, o Fire usa a do primeiro preço
   (`order_lines[0].price.unit_price[0].currency_code`) e, se faltar, esta. Sem nenhuma, `400`
   `VALIDATION_ERROR`. Um valor que não é um código de moeda é ignorado.
 </ParamField>
@@ -131,8 +169,14 @@ de um objeto, `required` vale quando você envia esse objeto.
 
 **O estado do pedido vem dos pagamentos.** Se todos os pagamentos trazem
 `details.transaction_status: "APPROVED"`, o pedido entra cobrado (`COMPLETED` / `SUCCEEDED`). Se
-algum vem `PENDING`, o pedido fica aberto, pendente de pagamento, e é cobrado depois com
-[Confirmar pagamento](/pt/api-reference/confirm-payment).
+não, o pedido fica aberto (`OPEN`) e é cobrado depois com
+[Confirmar pagamento](/pt/api-reference/confirm-payment):
+
+| Pagamentos | `status` | `payment_status` |
+|---|---|---|
+| Todos `APPROVED` | `COMPLETED` | `SUCCEEDED` |
+| Algum `REJECTED`, `FAILED` ou `CANCELLED` | `OPEN` | `FAILED` |
+| Qualquer outro caso (algum `PENDING`, ou sem `details`) | `OPEN` | `PENDING` |
 
 ### Canal, serviço, loja e entrega
 
@@ -176,7 +220,7 @@ algum vem `PENDING`, o pedido fica aberto, pendente de pagamento, e é cobrado d
   Forma de entrega. Opcional: sem ele, ou se não for um objeto, o pedido é uma retirada na loja.
   <Expandable title="fulfillment">
     <ParamField body="method" type="string">Como o pedido é entregue. `DELIVERY` é um delivery; qualquer outro valor (`POS`, `KIOSK`…) é uma retirada na loja. Sem ele, também é uma retirada. Gravado como veio como o método de entrega do pedido.</ParamField>
-    <ParamField body="details" type="object">Dados da entrega: `buzzer_name` (nome para chamar o cliente) e, para um delivery, `main_street`, `secondary_street`, `city`, `country` (também se aceita `name`), `zip_code`, `reference`, `latitude`, `longitude` e `additional_info.deliveryConfirmationCode`. Todos opcionais. Espera-se texto; outro valor não é rejeitado e é gravado como veio. Gravado como o endereço de entrega do pedido.</ParamField>
+    <ParamField body="details" type="object">Dados da entrega: `buzzer_name` (nome para chamar o cliente) e, para um delivery, `main_street`, `secondary_street`, `city`, `country` (o país da entrega; também se aceita `name`, e se chegarem os dois vale `name`), `zip_code`, `reference`, `latitude`, `longitude` e `additional_info.deliveryConfirmationCode`. Todos opcionais. Espera-se texto; outro valor não é rejeitado e é gravado como veio. Gravado como o endereço de entrega do pedido.</ParamField>
   </Expandable>
 </ParamField>
 
@@ -213,12 +257,12 @@ algum vem `PENDING`, o pedido fica aberto, pendente de pagamento, e é cobrado d
   e o sobrenome ficam vazios. Em `/api/v2/external/orders` o id do cliente tem que chegar por um
   header ou por `customer.uid`.
   <Expandable title="customer">
-    <ParamField body="uid" type="string">Id do cliente. Em `/api/v2/external/orders` só é usado se não chegar nenhum header de cliente: **um header prevalece sobre `customer.uid`** (veja [Identidade do cliente](#identidade-do-cliente)). Em `/api/v2/pos/orders` não é lido: o Fire usa o terminal do turno.</ParamField>
+    <ParamField body="uid" type="string">Id do cliente. Em `/api/v2/external/orders` só é usado se não chegar nenhum header de cliente: **um header prevalece sobre `customer.uid`** (veja [Identidade do cliente](#identidade-do-cliente)). Em `/api/v2/pos/orders` é o id do cliente; vazio ou `CONSUMIDOR_FINAL`, o Fire usa o terminal do turno.</ParamField>
     <ParamField body="name" type="string" required>Nome. Pode ser `""`. Exemplo: `"CONSUMIDOR"`.</ParamField>
     <ParamField body="last_name" type="string" required>Sobrenome. Pode ser `""`.</ParamField>
     <ParamField body="phone" type="string">Telefone.</ParamField>
     <ParamField body="email" type="string">E-mail. **O documento fiscal é enviado para este e-mail**: o de `billing` não chega à numeração.</ParamField>
-    <ParamField body="gov_id_type" type="string">Tipo de documento do cliente: um código do catálogo de [tipos de documento](/pt/api-reference/fiscal-document-types) do Fire. Só é usado se vier junto com `gov_id_number`. Se faltar um dos dois, o cliente é gravado com o documento de `billing`.</ParamField>
+    <ParamField body="gov_id_type" type="string">Tipo de documento do cliente: um código do catálogo de [tipos de documento](/pt/api-reference/fiscal-document-types) do Fire. Só é usado se vier junto com `gov_id_number`. Um tipo com forma de UUID é ignorado. Se faltar um dos dois, ou o tipo for ignorado, o cliente é gravado com o documento de `billing`. Em `/api/v2/pos/orders` não é usado.</ParamField>
     <ParamField body="gov_id_number" type="string">Número de documento do cliente.</ParamField>
     <ParamField body="external_id" type="string">Id do cliente no seu sistema. Gravado como `externalId` do cliente.</ParamField>
     <ParamField body="birthdate" type="string"><Tip>Novo no contrato de pedidos do Fire.</Tip>Data de nascimento do cliente. Opcional.</ParamField>
@@ -282,9 +326,10 @@ algum vem `PENDING`, o pedido fica aberto, pendente de pagamento, e é cobrado d
     <ParamField body="item_description" type="string" required>Nome do produto.</ParamField>
     <ParamField body="item_type" type="string" required>`PRODUCT`, `COMBO`, `MODIFIER`, `PACKAGING`, `SHIPPING_FEE`, `TIP` ou `EXTRA_CHARGES`. Quando o produto está no menu sincronizado, o tipo que o Fire grava vem do menu.</ParamField>
     <ParamField body="quantity" type="string" required>Quantidade: texto de inteiro positivo (`"1"`). Total da linha = preço unitário × quantidade.</ParamField>
-    <ParamField body="selected_currency" type="string">Moeda da linha. Opcional: o Fire usa a moeda do pedido.</ParamField>
+    <ParamField body="selected_currency" type="string">Moeda da linha. Opcional: o Fire usa a moeda do pedido. Se você a enviar, três letras maiúsculas ou `Points`; outro valor recebe `400` `VALIDATION_ERROR`.</ParamField>
     <ParamField body="price" type="object" required>
-      Só o preço unitário: `unit_price[]`, com um elemento. Veja [Preço unitário](#preço-unitário).
+      Só o preço unitário: `unit_price[]`, com pelo menos um elemento. O Fire usa o primeiro como o
+      preço da venda. Veja [Preço unitário](#preço-unitário).
     </ParamField>
     <ParamField body="modifier_groups" type="object[]" required>
       Grupos de modificadores. `[]` se não houver. Cada grupo: `uid` e `description` (texto não vazio,
@@ -331,7 +376,7 @@ total da linha        = gross_price × quantity                (o Fire calcula)
 
 <ParamField body="unit_price[]" type="object[]" required>
   <Expandable title="unit_price[0]">
-    <ParamField body="currency_code" type="string">Moeda do preço. Opcional: o Fire usa a moeda do pedido.</ParamField>
+    <ParamField body="currency_code" type="string">Moeda do preço. Opcional: o Fire usa a moeda do pedido. Se você a enviar, três letras maiúsculas ou `Points`; outro valor recebe `400` `VALIDATION_ERROR`. No Brasil não é preciso: as regras reconhecem o Brasil pelo país do vendor (veja [Brasil](#brasil)). Se você enviar em um preço, envie o mesmo valor em todos os preços do pedido (linhas e modificadores), ou em nenhum: com moedas misturadas o Fire monta um total por moeda e o pedido não fecha com os pagamentos.</ParamField>
     <ParamField body="net_price" type="string" required>Preço sem imposto, **antes** do desconto de produto. Exemplo: `"100.00"`.</ParamField>
     <ParamField body="discount_value" type="string" required>Desconto de produto sem imposto: a soma de `discounts[].discount_value`. `"0"` sem desconto. Exemplo: `"30.00"`.</ParamField>
     <ParamField body="discounts" type="object[]">
@@ -369,7 +414,7 @@ total da linha        = gross_price × quantity                (o Fire calcula)
   Pagamentos do pedido. Pelo menos um. A validação de forma não o exige, mas sem pagamentos o pedido
   é rejeitado com `400` `VALIDATION_ERROR` (`At least one payment method is required`).
   <Expandable title="payment_methods[]">
-    <ParamField body="method" type="string" required>Forma de pagamento: o código da forma da conta, em maiúsculas (`CASH`, `CREDIT`, `DEBIT`, `DIGITAL`, `IFOOD`…). As formas e seus processadores estão em [Configuração de formas de pagamento (v2)](/pt/api-reference/payment-methods-config-v2).</ParamField>
+    <ParamField body="method" type="string" required>Forma de pagamento: o código da forma da conta, em maiúsculas (`CASH`, `CREDIT`, `DEBIT`, `DIGITAL`…). As formas e seus processadores estão em [Configuração de formas de pagamento (v2)](/pt/api-reference/payment-methods-config-v2).</ParamField>
     <ParamField body="total" type="string" required>Valor da venda que este pagamento cobre, como texto (não o dinheiro entregue: esse vai em `details.customer_cash_amount`, e o troco em `details.change_amount`). É o valor que a [regra de pagamentos](#as-sete-regras) soma. Exemplo: `"64.90"`.</ParamField>
     <ParamField body="details" type="object | null">
       Detalhe da transação. **Recomendado: envie sempre.** Sem ele, ou em `null`, o pagamento é
@@ -378,16 +423,16 @@ total da linha        = gross_price × quantity                (o Fire calcula)
       <Expandable title="details">
         <ParamField body="transaction_status" type="string" required>`APPROVED` ou `PENDING`. Um pagamento `PENDING` deixa o pedido aberto, aguardando cobrança.</ParamField>
         <ParamField body="transaction_id" type="string" required>Id da transação.</ParamField>
-        <ParamField body="transaction_date" type="object" required>`date` (obrigatório: ISO 8601 com fuso, ou milissegundos epoch; sem fuso é lido como UTC), `time_zone_type` e `time_zone_name` (opcionais).</ParamField>
+        <ParamField body="transaction_date" type="object" required>`date` (obrigatório: ISO 8601 com fuso, ou milissegundos epoch; sem fuso é lido como UTC), `time_zone_type` e `time_zone_name` (opcionais; no Brasil não são gravados).</ParamField>
         <ParamField body="exact_payment" type="boolean" required>`true` se o cliente pagou o valor exato.</ParamField>
         <ParamField body="processor" type="string">Quem processou a cobrança (`PIX`, `Cartão`, o agregador). Vai como veio nos eventos; se faltar ou vier vazio, o Fire usa `method`. Um PIX vai como `method: "DIGITAL"` + `processor: "PIX"`.</ParamField>
-        <ParamField body="transaction_type" type="string">Exemplo: `"CREDIT"`.</ParamField>
+        <ParamField body="transaction_type" type="string">Exemplo: `"CREDIT"`. No Brasil não é gravado.</ParamField>
         <ParamField body="payment_method_code" type="string | null">
           Marca a parte do pagamento coberta por um terceiro. Hoje se usa `AGGREGATOR_DISCOUNT`. Até 50
           caracteres. Gravado como `paymentMethodCode` do pagamento.
         </ParamField>
         <ParamField body="reference_number" type="string | null">
-          <Tip>Desde o contrato de pedidos do Fire, é gravado como chega.</Tip>
+          <Tip>Desde o contrato de pedidos do Fire, é gravado como chega, exceto em `/api/v2/pos/orders`.</Tip>
           Número de referência da cobrança no processador (ex.: o NSU de um cartão ou a referência de um
           pagamento móvel). Serve para encontrar a cobrança e estorná-la.
         </ParamField>
@@ -395,17 +440,17 @@ total da linha        = gross_price × quantity                (o Fire calcula)
         <ParamField body="mid" type="string | null">Id do estabelecimento.</ParamField>
         <ParamField body="authorization_code" type="string | null">Código de autorização.</ParamField>
         <ParamField body="voucher" type="string | null">Voucher.</ParamField>
-        <ParamField body="customer_cash_amount" type="string">Dinheiro entregue. Vazio = `0`.</ParamField>
+        <ParamField body="customer_cash_amount" type="string">Dinheiro entregue. Vazio = `0`. No Brasil é gravado como número com 2 decimais; nos demais países, como texto.</ParamField>
         <ParamField body="change_amount" type="string">Troco entregue, não negativo. Vazio = `0`.</ParamField>
-        <ParamField body="acquirer" type="object | null">`code`, `name` e `cnpj` (todos texto, opcionais).</ParamField>
+        <ParamField body="acquirer" type="object | null">`code`, `name` e `cnpj` (todos texto, opcionais). No Brasil, sem `cnpj`, o Fire grava `code` como `cnpj`.</ParamField>
         <ParamField body="card" type="object | null">`mask`, `bin`, `last_four_digits`, `brand`, `external_card_brand_id`, `holder`, `card_country` (todos texto, opcionais). Gravado com `card_country` também nos pagamentos em dinheiro.</ParamField>
         <ParamField body="id_auth" type="string | null">Id de autorização do processador.</ParamField>
-        <ParamField body="receipt_customer" type="string | null">Texto do comprovante do cliente.</ParamField>
+        <ParamField body="receipt_customer" type="string | null">Texto do comprovante do cliente. No Brasil, sem ele, o Fire grava `voucher`.</ParamField>
         <ParamField body="receipt_merchant" type="string | null">Texto do comprovante do estabelecimento.</ParamField>
       </Expandable>
     </ParamField>
     <ParamField body="metadata" type="object">
-      <Tip>Desde o contrato de pedidos do Fire, é gravada inteira.</Tip>
+      <Tip>Desde o contrato de pedidos do Fire, é gravada inteira, exceto em `/api/v2/pos/orders` (veja [Duas entradas, um contrato](#duas-entradas-um-contrato)).</Tip>
       Dados livres do pagamento: o Fire grava o objeto completo, com as chaves que você enviar (por
       exemplo, os dados do processador: NSU, código de autorização, parcelas). Chaves com significado:
       `external_payment_method_id` (o id do meio no seu sistema) e, num pagamento em dinheiro em moeda
@@ -447,22 +492,24 @@ total da linha        = gross_price × quantity                (o Fire calcula)
 
 <ParamField body="extra_charges" type="object[]">
   Cobranças feitas **por cima** do total do pedido: uma taxa de serviço, uma gorjeta, uma doação, o
-  imposto sobre o pagamento (IGTF na Venezuela). Não somam ao `total` das linhas; os pagamentos as
+  imposto sobre o pagamento (IGTF na Venezuela), o ajuste por arredondamento do dinheiro. Não somam
+  ao `total` das linhas; os pagamentos as
   cobrem. Até 10 por pedido. Veja [Frete e cobranças extras](#frete-e-cobranças-extras) para a conta e um
   exemplo, e [Cobranças extras](/pt/events/order-completed#cobranças-extras) para como saem nos eventos.
   <Expandable title="extra_charges[]">
     <ParamField body="type" type="string">
-      `SERVICE_FEE`, `TIP`, `DONATION`, `PAYMENT_TAX` ou `OTHER`. Um valor fora da lista é rejeitado com `400`
+      `SERVICE_FEE`, `TIP`, `DONATION`, `PAYMENT_TAX`, `ROUNDING` ou `OTHER`. Um valor fora da lista é rejeitado com `400`
       `VALIDATION_ERROR`. Se você não o enviar, a Fire classifica a cobrança pela `description` com a
       configuração de cobranças do canal; sem regra, sai `OTHER`.
     </ParamField>
     <ParamField body="code" type="string">Código da cobrança, p. ex. `IGTF`; numa `DONATION`, o identificador tributário da instituição. Se você o enviar, ele prevalece sobre o da configuração do canal.</ParamField>
     <ParamField body="rate" type="number | string">Taxa como fração: `0.03` ou `"0.03"` (3 %). Como texto, até 12 caracteres. Nos eventos sai como texto.</ParamField>
     <ParamField body="description" type="string">Texto para exibir, p. ex. `IGTF 3%`.</ParamField>
-    <ParamField body="total" type="string" required>Valor em decimais, como texto: `"0.30"`.</ParamField>
+    <ParamField body="total" type="string" required>Valor em decimais, como texto: `"0.30"`. Não negativo, exceto em `ROUNDING`.</ParamField>
   </Expandable>
-  Se houver cobranças `PAYMENT_TAX` e os pagamentos declararem `metadata.payment_tax`, os dois valores
-  têm que coincidir no centavo; caso contrário, `400` `VALIDATION_ERROR`.
+  Se houver cobranças `PAYMENT_TAX` e os pagamentos declararem `metadata.payment_tax`, a soma das
+  cobranças e a de `payment_tax.amount` podem diferir no máximo 1 centavo; caso contrário, `400`
+  `VALIDATION_ERROR`. Veja o [exemplo](#imposto-sobre-o-pagamento-igtf).
 </ParamField>
 
 ## Campos que não são mais usados
@@ -498,14 +545,14 @@ linhas ou pagamentos.
 | `customer.metadata` | `billing.additional_info` |
 | `operator.session.start_timestamp`, `operator.session.end_timestamp` | — (basta `operator.session.uid`) |
 | `metadata.pos` | `device` e `operator` |
-| `metadata.initiatedAt` ou `initiated_at`, `metadata.clisitefInfo` ou `clisitef_info`, `metadata.promotionalNotification` ou `promotional_notification`, `metadata.close_cashea_info` | — |
+| `metadata.initiatedAt` ou `initiated_at`, `metadata.promotionalNotification` ou `promotional_notification`, e outras chaves próprias de processadores de pagamento | — |
 
 Uma chave que não é do contrato nem está nesta tabela é descartada sem aviso: não é gravada e não
 aparece em `warnings`. Em `/api/v2/pos/orders`, `vendor_uid` da raiz também não é gravado, mas se
 chegar tem que ser o vendor da loja do turno; senão, `403` `STORE_VENDOR_MISMATCH`.
 
 Continuam no contrato, e não aparecem em `warnings`: `store_uid` da raiz,
-`details.reference_number`, a metadata livre do pagamento, a moeda de cada preço (`Points`
+`details.reference_number` e a metadata livre do pagamento (exceto em `/api/v2/pos/orders`), a moeda de cada preço (`Points`
 incluído), `modifier_groups[].operation` e os tipos `COMBO`, `MODIFIER` e `PACKAGING`.
 
 Pela forma, o Fire rejeita um preço que não é texto numérico. Um valor com mais de 4 decimais e uma
@@ -648,7 +695,9 @@ com subtotal 200, desconto 50 (30 + 20), imposto 28,50 (13,30 + 19 − 3,80) e t
   "discounts": [{ "code": "WELCOME20", "type": "FIXED", "total": "20.00", "taxes_value": "3.80", "total_with_taxes": "23.80" }],
   "shipping_cost": [{ "description": "Entrega", "subtotal_before_taxes": "10.00", "taxes_value": "0", "total": "10.00" }],
   "extra_charges": [{ "type": "TIP", "description": "Gorjeta", "total": "5.00" }],
-  "payment_methods": [{ "method": "CREDIT", "total": "193.50" }]
+  "payment_methods": [{ "method": "CREDIT", "total": "193.50",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0001", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
 }
 ```
 
@@ -771,6 +820,18 @@ calcula os impostos como com `taxes: []`. Um desconto no total no Brasil leva `t
 igual a `total`. A regra I12 não se aplica no Brasil. O frete e as cobranças extras também chegam ao
 pedido no Brasil.
 
+**As regras reconhecem o Brasil pelo país do vendor da sua API key** (em `/api/v2/pos/orders`, o do
+turno), não por um campo do corpo: não é preciso enviar `currency_code: "BRL"`. Se você enviar, envie
+`"BRL"`: outro valor não muda como o pedido é julgado.
+
+Os pagamentos no Brasil são gravados assim:
+
+- `transaction_type`, `transaction_date.time_zone_type` e `transaction_date.time_zone_name` não são
+  gravados.
+- `customer_cash_amount` é gravado como número com 2 decimais.
+- Sem `receipt_customer`, o Fire grava `voucher` como comprovante do cliente.
+- Sem `acquirer.cnpj`, o Fire grava `acquirer.code` como `cnpj`.
+
 ## Frete e cobranças extras
 
 Além dos produtos, uma venda pode cobrar **frete** e **cobranças extras**. Nenhum dos dois é um
@@ -779,7 +840,7 @@ produto nem faz parte do total do pedido: são cobrados **por cima** dele, e os 
 | O quê | Onde vai | Exemplos |
 |---|---|---|
 | **Frete** | `shipping_cost[]`, no máximo um | A taxa de entrega |
-| **Cobrança extra** | `extra_charges[]`, até 10, cada uma com o seu `type` | `SERVICE_FEE` (taxa de serviço), `TIP` (gorjeta), `DONATION` (doação a uma instituição), `PAYMENT_TAX` (imposto sobre o pagamento, como o IGTF), `OTHER` |
+| **Cobrança extra** | `extra_charges[]`, até 10, cada uma com o seu `type` | `SERVICE_FEE` (taxa de serviço), `TIP` (gorjeta), `DONATION` (doação a uma instituição), `PAYMENT_TAX` (imposto sobre o pagamento, como o IGTF), `ROUNDING` (ajuste por arredondamento do dinheiro), `OTHER` |
 
 ```text
 total do pedido = Σ gross_price × quantity − Σ discounts[].total − Σ discounts[].taxes_value
@@ -788,13 +849,19 @@ pagamentos      = total do pedido + shipping_cost[0].total + Σ extra_charges[].
 
 - `type` é uma lista fechada. Envie-o: é o que os relatórios, os eventos e o documento fiscal leem. Se
   você não o enviar, o Fire classifica a cobrança pela `description` com a configuração de cobranças do
-  canal da sua conta, e sem regra é `OTHER`. `DONATION` e `PAYMENT_TAX` só você declara: a configuração
-  do canal nunca os atribui.
+  canal da sua conta, e sem regra é `OTHER`. `DONATION`, `PAYMENT_TAX` e `ROUNDING` só você declara: a
+  configuração do canal nunca os atribui.
 - Uma **doação** vai com o identificador tributário da instituição em `code` e o seu nome em
   `description`. Uma gorjeta ou uma doação não são venda: não levam imposto.
 - Um **cupom que cobre o frete** é frete `0`, nunca uma cobrança negativa. Um desconto nunca é uma
   cobrança: vai numa das [duas formas de desconto](#descontos).
 - O desconto no total nunca reduz o frete nem as cobranças: a regra I14 o compara só com os produtos.
+- Um **ajuste por arredondamento do dinheiro** vai como cobrança `ROUNDING`. É a única cobrança com
+  `total` negativo (`"-2.00"` quando a cobrança em dinheiro é arredondada para baixo). Não é venda: o
+  total do pedido e o documento fiscal seguem pelo valor exato, e a regra P2 o soma com o seu sinal.
+  Suas regras: não pode ser `0`; no máximo um por pedido; exige pelo menos um pagamento `CASH`; e o seu
+  valor absoluto não passa de 50 por pagamento `CASH` (50 com um pagamento em dinheiro, 100 com dois).
+  Se não as cumprir, `400` `VALIDATION_ERROR`.
 
 **Exemplo: produtos, gorjeta, doação e frete.** Uma linha de 100 + IVA 19% (119,00), frete 10, uma
 gorjeta de 11,90 e uma doação de 2.
@@ -824,19 +891,170 @@ gorjeta de 11,90 e uma doação de 2.
     { "type": "TIP", "description": "Gorjeta 10%", "rate": "0.10", "total": "11.90" },
     { "type": "DONATION", "code": "76000000-0", "description": "Fundação para a infância", "total": "2.00" }
   ],
-  "payment_methods": [{ "method": "CREDIT", "total": "142.90" }]
+  "payment_methods": [{ "method": "CREDIT", "total": "142.90",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0002", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
 }
 ```
 
 O Fire grava o total do pedido em 119,00, o frete em `payments.shippingCost[]`, e a gorjeta e a doação
 em `payments.extraCharges[]`, cada uma com o seu `type`, `code` e `rate`; veja
 [Cobranças extras](/pt/events/order-completed#cobranças-extras) e
-[Doação](/pt/events/order-completed#doação) para como saem nos eventos.
+[Doação](/pt/events/order-completed#doação) para como saem nos eventos. Sem
+`details.transaction_status: "APPROVED"` no pagamento, o pedido ficaria aberto e a regra P2 não
+seria julgada.
 
 **Um pedido que nasce `OPEN`** mantém o seu frete e as suas cobranças. Ao cobrá-lo com
 [Confirmar pagamento](/pt/api-reference/confirm-payment), as peças aprovadas somam o total do pedido
 sozinho (119,00) ou o total mais o frete e as cobranças (142,90), exato; qualquer outro valor é
 rejeitado.
+
+## Mais exemplos
+
+Trechos do corpo: vão com o resto dos campos de qualquer pedido (`order_code`, `store`,
+`channel`…). As contas estão abaixo de cada um.
+
+### Vários pagamentos, com troco
+
+Uma linha de 100 + IVA 19 % (119,00) paga com 50 em dinheiro e 69 no cartão. O cliente entrega
+60 em dinheiro e recebe 10 de troco.
+
+```json corpo (fragmento)
+{
+  "order_lines": [{
+    "item_id": "…", "item_description": "Hambúrguer", "item_type": "PRODUCT",
+    "quantity": "1", "modifier_groups": [],
+    "price": { "unit_price": [{
+      "net_price": "100.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "19" }],
+      "taxes_value": "19.00", "gross_price": "119.00"
+    }] }
+  }],
+  "payment_methods": [
+    { "method": "CASH", "total": "50.00",
+      "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0003-1", "exact_payment": false,
+                   "customer_cash_amount": "60.00", "change_amount": "10.00",
+                   "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } },
+    { "method": "CREDIT", "total": "69.00",
+      "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0003-2", "exact_payment": true,
+                   "transaction_date": { "date": "2026-12-16T12:31:00-05:00" } } }
+  ]
+}
+```
+
+| Conta | Valor |
+|---|---:|
+| Linha: 100 + 19 % de 100 | 119,00 |
+| **Total do pedido** (sem frete nem cobranças) | **119,00** |
+| Pagamentos (P2): 50,00 + 69,00 | 119,00 |
+| Troco do dinheiro: 60,00 − 50,00 | 10,00 |
+
+O `total` de cada pagamento é o que ele cobre da venda, não o dinheiro entregue: o dinheiro vai em
+`customer_cash_amount` e o troco em `change_amount`.
+
+### Um pagamento pendente
+
+A mesma linha, com o pagamento ainda sem aprovar (por exemplo, um pagamento digital que é confirmado
+depois).
+
+```json corpo (fragmento)
+{
+  "payment_methods": [
+    { "method": "DIGITAL", "total": "119.00",
+      "details": { "transaction_status": "PENDING", "transaction_id": "TX-0004", "exact_payment": true,
+                   "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }
+  ]
+}
+```
+
+A resposta é `201` com `status: "OPEN"`, `payment_status: "PENDING"` e `fiscal: null`. O Fire
+grava o pedido aberto, com o pagamento pendente, e emite
+[`order.opened`](/pt/events/order-opened). A regra P2 não é julgada: só se aplica a pedidos que chegam
+pagos. A política de injeção é avaliada. O pedido é cobrado depois com
+[Confirmar pagamento](/pt/api-reference/confirm-payment); se o seu vendor numera na injeção, ele é
+numerado ao ser cobrado.
+
+### Imposto sobre o pagamento (IGTF)
+
+Na Venezuela, um pagamento em dinheiro em moeda estrangeira paga o IGTF (3 % do que esse pagamento
+aplica ao pedido). O imposto vai em dois lugares que têm que coincidir: no pagamento
+(`metadata.payment_tax`) e como cobrança `PAYMENT_TAX` em `extra_charges`. Fica fora do total dos
+produtos, e o `total` do pagamento o inclui. Exemplo: uma linha de 100 + IVA 16 % (116,00), paga toda
+em dinheiro em moeda estrangeira.
+
+```json corpo (fragmento)
+{
+  "order_lines": [{
+    "item_id": "…", "item_description": "Hambúrguer", "item_type": "PRODUCT",
+    "quantity": "1", "modifier_groups": [],
+    "price": { "unit_price": [{
+      "net_price": "100.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "16" }],
+      "taxes_value": "16.00", "gross_price": "116.00"
+    }] }
+  }],
+  "extra_charges": [
+    { "type": "PAYMENT_TAX", "code": "IGTF", "description": "IGTF 3%", "rate": "0.03", "total": "3.48" }
+  ],
+  "payment_methods": [
+    { "method": "CASH", "total": "119.48",
+      "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0005", "exact_payment": false,
+                   "customer_cash_amount": "120.00", "change_amount": "0.52",
+                   "transaction_date": { "date": "2026-12-16T12:30:00-04:00" } },
+      "metadata": {
+        "tendered_currency": "USD", "tendered_amount": "120.00",
+        "exchange_rate": "1", "exchange_rate_date": "2026-12-16",
+        "payment_tax": { "code": "IGTF", "rate": "0.03", "base": "116.00", "amount": "3.48" }
+      } }
+  ]
+}
+```
+
+| Conta | Valor |
+|---|---:|
+| Linha: 100 + 16 % de 100 | 116,00 |
+| **Total do pedido** (o IGTF não entra) | **116,00** |
+| IGTF: 3 % de 116,00 (`payment_tax.base`) | 3,48 |
+| Cobrança `PAYMENT_TAX` = `payment_tax.amount` | 3,48 = 3,48 |
+| Pagamentos (P2): 116,00 + 3,48 | 119,48 |
+| Troco: 120,00 − 119,48 | 0,52 |
+
+Se a soma das cobranças `PAYMENT_TAX` e a de `payment_tax.amount` diferirem em mais de 1 centavo, a
+resposta é `400` `VALIDATION_ERROR`.
+
+### Uma linha com dois impostos
+
+Fora do Brasil, uma linha pode levar vários impostos, cada um com o seu `percentage`.
+`taxes_value` é a base vezes a soma das alíquotas (regra I12). Exemplo: base 50, IVA 19 % e imposto
+sobre o consumo 8 %, quantidade 2.
+
+```json corpo (fragmento)
+{
+  "order_lines": [{
+    "item_id": "…", "item_description": "Hambúrguer", "item_type": "PRODUCT",
+    "quantity": "2", "modifier_groups": [],
+    "price": { "unit_price": [{
+      "net_price": "50.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "50.00",
+      "taxes": [{ "name": "IVA", "percentage": "19" }, { "name": "Imposto sobre o consumo", "percentage": "8" }],
+      "taxes_value": "13.50", "gross_price": "63.50"
+    }] }
+  }],
+  "payment_methods": [
+    { "method": "CREDIT", "total": "127.00",
+      "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0006", "exact_payment": true,
+                   "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }
+  ]
+}
+```
+
+| Conta | Valor |
+|---|---:|
+| `taxes_value` (I12): 50,00 × (19 + 8) / 100 | 13,50 |
+| `gross_price` (I11): 50,00 + 13,50 | 63,50 |
+| Total da linha: 63,50 × 2 | 127,00 |
+| **Total do pedido** (I6) | **127,00** |
+| Pagamentos (P2) | 127,00 |
 
 ## As sete regras
 
@@ -887,13 +1105,34 @@ Cada regra é julgada em um de três modos:
 | `observe` | O pedido **entra** (`201`) e o achado fica registrado para a sua conta revisar |
 | `off` | A regra não é conferida |
 
-**Por padrão, cada uma das sete regras assume o modo que o seu vendor já tem para as regras de
-validação da API v1**: uma conta estrita na v1 é estrita na v2, uma que observa observa, e uma
-desligada continua desligada. I6 e P2 são julgadas exatamente como na v1: **P2 nunca rejeita por
-padrão**. A sua conta pode mudar qualquer uma das sete por canal, só para a v2, sem mexer na v1. As
-demais regras de validação (impostos, produtos mapeados, tipo de produto, troco) seguem com a
-configuração da v1: veja
-[Rejeição por regras de validação](/pt/api-reference/inject-order-partners#rejeição-por-regras-de-validação).
+**Quem configura.** O modo de cada regra é definido pela sua conta no Fire, por vendor e, se ela
+quiser, por canal. O integrador não o escolhe nem o muda pela API. Antes de certificar, pergunte à
+conta qual modo cada regra tem para o seu vendor e o seu canal.
+
+**Padrão.** Uma conta que nunca configurou as regras as tem todas em `off`: nada é conferido. Quando
+a conta define um modo geral para o seu vendor (o mesmo que a API v1 usa), as regras da v2 o assumem
+assim:
+
+| Regra | Modo na v2 se a conta não definiu uma regra própria para a v2 |
+|---|---|
+| I10, I11, I12, I14, I15 | O modo geral do vendor |
+| I6 | O modo que I6 tem na v1 (o geral, ou o da sua regra por canal) |
+| P2 | O modo que P2 tem na v1, que nunca é `strict`: no máximo `observe`. Só uma regra própria da v2 a coloca em `strict` |
+| I18 | `off`. É ligada só com uma regra explícita, na v1 ou na v2 |
+| I1, I2, I3, I4, I5, I7, P1 | A configuração da v1 (o modo geral ou a sua regra por canal) |
+| I8 | A configuração da v1, mas nunca `strict`: no máximo `observe` |
+| I9 | `off`. É ligada só com uma regra explícita da v1 |
+
+A sua conta pode mudar I6, I10, I11, I12, I14, I15, I18 e P2 por canal, só para a v2, sem mexer na
+v1. As demais seguem sempre a configuração da v1 (veja
+[Rejeição por regras de validação](/pt/api-reference/inject-order-partners#rejeição-por-regras-de-validação)).
+Um valor mal carregado na configuração nunca coloca uma regra em `strict`: o Fire o trata como
+`observe`. Uma regra da v2 mal escrita é ignorada e vale o modo geral do vendor.
+
+**O que acontece em cada modo.** Em `observe`, a venda entra com `201` e a resposta não traz o
+achado: ele fica registrado para a conta revisar. Em `strict`, basta um achado em `strict` para
+rejeitar o pedido inteiro com o `400` abaixo, mesmo que outras regras estejam em `observe`. O pedido
+não é gravado, não é numerado e a requisição fica registrada com o motivo.
 
 <Warning>
   Envie as formas canônicas em todos os pedidos. Uma conta pode passar uma regra para `strict` a
@@ -905,8 +1144,10 @@ configuração da v1: veja
 O envelope é o de sempre; tudo vai em `details`. Cada violação traz `invariant`, `category` (estável,
 para automatizar), `path` (o caminho no corpo que você enviou), `expected`, `received`, `difference` (a
 diferença absoluta, em decimais; `null` quando o valor não é um montante) e `message`. I6 acrescenta
-`lines`: quanto soma cada produto. Um pedido com vários problemas traz todos em `violations[]`; o
-`message` da raiz cita os três primeiros.
+`lines`: quanto soma cada produto. Um pedido com vários problemas traz em
+`violations[]` todos os achados de regras em `strict` (os de regras em `observe` não aparecem); o
+`message` da raiz cita os três primeiros e, se houver mais, termina em
+`(+N more, see details.violations)`.
 
 ```json 400 — vários problemas
 {
@@ -926,6 +1167,54 @@ diferença absoluta, em decimais; `null` quando o valor não é um montante) e `
   }
 }
 ```
+
+## As demais regras
+
+Além das sete regras, a v2 roda as regras de validação da v1. Elas julgam o pedido **como o Fire o
+monta** a partir do seu corpo, não o corpo como chegou. O `path` aponta para o seu corpo: um preço
+total sai como `…price.unit_price[0]`, e um total de linha que o Fire calcula sai como
+`order_lines[i] (computed line total)`. Valores na escala da sua moeda (`"5.00"`).
+
+| Código | `category` | O que confere | Tolerância | `path` | Brasil |
+|---|---|---|---|---|---|
+| I1 | `TAX_MISSING` | Um produto ou modificador com preço traz pelo menos um imposto em `taxes[]`. Um modificador em 0 não conta | Nenhuma | O nó, `…price.unit_price[0]` | Sim. Quando o Fire calcula os impostos da venda e o produto está no catálogo, uma rejeição de I1 cai para `observe` |
+| I2 | `TAX_MALFORMED` | Cada imposto, já montado pelo Fire, tem `name`, `rate`, `amount` e `base` | Nenhuma | `…taxes[i]` | Sim |
+| I3 | `TAX_MALFORMED` | No preço total de cada nó, Σ `taxes[].amount` = o imposto do nó | Nenhuma (exato) | O nó | Sim |
+| I4 | `TAX_MALFORMED` | Um mesmo imposto com a mesma alíquota é escrito igual em todo o pedido (`0.19` e `0.190` são duas formas) | Nenhuma | `order_lines` | Sim |
+| I5 | `TAX_MALFORMED` | A base de um imposto não traz frações de centavo quando o subtotal do nó está em centavos | Nenhuma | `…taxes[i]` | Sim |
+| I7 | `PRODUCT_NOT_MAPPED` | Cada linha traz `additional_info.externalCode` (ou `external_code`) não vazio | Nenhuma | `order_lines[i]` | Sim |
+| I8 | `MODIFIER_NOT_MAPPED` | Cada modificador com preço traz `additional_info.externalCode` (ou `external_code`) | Nenhuma | `…selected_modifiers[j]` | Sim. Nunca rejeita |
+| I9 | `PRODUCT_TYPE_MISMATCH` | O `item_type` que você enviou chega e é o do menu sincronizado | Nenhuma | O nó | Sim, mas no Brasil o `item_type` dos modificadores não é gravado (como hoje): com I9 ligada eles são reportados como sem tipo mesmo que você envie |
+| I18 | `ORDER_DISCOUNT_NOT_APPLIED` | Um desconto no total declarado reduz de verdade o total: se as linhas sozinhas já somam o total, o desconto não foi aplicado | A de I6: ±(u × n + u) | `discounts` | Sim |
+| P1 | `CASH_CHANGE_INVALID` | Em cada pagamento `CASH` com `customer_cash_amount` maior que 0: o dinheiro cobre o pagamento, o troco é dinheiro − `total`, e o troco não passa de 1.000 vezes o pagamento. Com `metadata.payment_tax`, o troco também pode ser dinheiro − `total` − o imposto | 1 centavo | `payment_methods[i]` | Sim |
+
+Mensagens (o `message` de cada violação, em inglês):
+
+| Código | `message` |
+|---|---|
+| I1 | `this node has a price but sends no taxes[]. Every priced node must declare its own tax breakdown, including $0 modifiers (with base and amount in 0).` |
+| I2 | `this tax entry is incomplete (missing: rate). Every entry must carry name, rate, amount and base.` |
+| I3 | `the sum of taxes[].amount is 1.90 but taxValue is 2.00. Both must be the same number.` |
+| I4 | `the same rate is written in more than one format (0.19, 0.190). Use one spelling for the whole order.` |
+| I5 | `taxes[].base is 13.0347 while subtotalWithoutTaxes is 13.03. Send the same value at the same precision in both fields — do not round one and not the other.` |
+| I7 | `product "Hambúrguer" has no externalCode. Map it to the store catalog before sending the order.` |
+| I8 | `priced option "Queijo extra" has no externalCode. Map it to the store catalog before sending the order.` |
+| I9 | `product "Combo" was sent as type PRODUCT but the menu configures it as COMBO. Send the type of the synchronized menu.` |
+| I18 | `the order declares a discount of 20.00 but the products already add up to the order total 119.00: the discount is not applied anywhere. …` |
+| P1 | `the cash handed over, the bill and the change do not add up (expected 5.00, received 3.00). Check customerCashAmount and changeAmount.` |
+
+Exemplos que quebram uma regra, com a conta:
+
+| Regra | O que foi enviado | Conta | O que enviar |
+|---|---|---|---|
+| I1 | Fora do Brasil, uma linha com `net_price: "100.00"`, `gross_price: "100.00"` e `taxes: []` | A linha cobra 100 e não declara nenhum imposto | O imposto da linha em `taxes[]`; se de fato não leva, pergunte à conta se I1 está ligada |
+| I7 | Uma linha sem `additional_info.externalCode` | `externalCode` vazio | O código do produto no catálogo da loja |
+| I9 | Um combo enviado com `item_type: "PRODUCT"` | O menu diz `COMBO` | O tipo do menu sincronizado |
+| P1 | Pagamento `CASH` com `total: "45.00"`, `customer_cash_amount: "50.00"`, `change_amount: "3.00"` | Troco esperado 50,00 − 45,00 = 5,00; chegou 3,00 (diferença 2,00) | `change_amount: "5.00"` |
+
+Quando uma linha não tem `externalCode` (I7), os demais problemas dessa linha não são listados à
+parte: o código que falta é a causa. Se o pedido é rejeitado por outra regra dessa linha, o I7 vai
+também em `violations[]`, mesmo em `observe`.
 
 ## Políticas de injeção
 
@@ -1050,6 +1339,25 @@ Decida por `fiscal.action`, não pelo código HTTP. Os códigos de falha e o que
 em [Numeração fiscal na injeção](/pt/api-reference/inject-order-partners#numeração-fiscal-na-injeção).
 Um `FLAG` da política de injeção não muda nada fiscal: a venda é numerada normalmente.
 
+## Configurações da conta
+
+Estas configurações mudam como uma venda pela v2 é gravada ou rejeitada. Quem as define é a sua conta
+no Fire, nunca o integrador: pergunte à conta quais estão ligadas para o seu vendor antes de
+certificar.
+
+| Configuração | O que faz | Padrão | O que você vê |
+|---|---|---|---|
+| Modo das regras (por vendor, regra e canal) | Decide se cada regra está em `off`, `observe` ou `strict` (veja [Como são julgadas](#como-são-julgadas)) | `off` | `201` sem mudanças em `observe`; `400` `ORDER_INVARIANT_VIOLATION` em `strict` |
+| [Política de injeção](#políticas-de-injeção) da v2 (por vendor) | Regras da conta que aceitam, marcam ou rejeitam uma venda. É separada da política da v1 | Sem regras: tudo entra | `policy.injection` no `201`, ou `400` `ORDER_POLICY_REJECTED` |
+| Vendas fora do horário (por vendor) | O que fazer com uma venda que chega fora do horário de venda da loja para o seu canal e serviço: `accept`, `flag` ou `reject`. É julgada com a hora em que o Fire recebe o pedido, com 5 minutos de tolerância depois do fechamento de cada faixa. Uma loja sem horário ou sem fuso horário sempre está dentro | `accept`: não é conferido | `accept` e `flag`: `201` (com `flag` o pedido fica marcado para a conta). `reject`: `400` `BUSINESS_ERROR` com `details.reason: "OUTSIDE_SALES_WINDOW"` |
+| Loja ativa e dia de negócio | A loja tem que estar ativa e publicada, e com o dia de negócio aberto. Não pode ser desligada | Sempre | `400` `BUSINESS_ERROR` |
+| Arredondamento de valores (por país) | Grava e fatura com 0, 1 ou 2 decimais, para o mais próximo, sempre para cima ou sempre para baixo. O Fire arredonda a base do que foi cobrado e deixa o imposto como cobrado − base. As regras usam essa unidade como `u` | Desligado: 2 decimais | Valores gravados nessa unidade; podem diferir do enviado em uma unidade por linha |
+| Rateio do desconto no total nas linhas (por país) | Reparte o desconto no total entre os produtos, em proporção ao que cada um cobra | Desligado | Cada linha com a sua parte do desconto; `totals[0].discounts[]` vazio; mesmos totais |
+| [Numeração fiscal na injeção](#numeração-fiscal) (por vendor) | Numera a venda cobrada dentro da mesma requisição. Se não numera, decide a política do vendor: `CONTINUE` ou `REFUND` | Desligada | `fiscal` no `201`, ou `400` `FISCAL_NUMBERING_FAILED` com `REFUND` |
+| Moeda do país do vendor | A moeda do pedido e as regras de país (Brasil ou não) | A do país do vendor da sua API key | A moeda gravada no pedido |
+| Cobranças por canal | Classifica uma cobrança extra sem `type` pela sua `description` | Sem regra: `OTHER` | O `type` gravado da cobrança |
+| Cálculo de impostos no Brasil | No Brasil, com `taxes: []`, o Fire calcula os impostos com o grupo fiscal da loja e o NCM do catálogo | — | Os impostos gravados em cada linha |
+
 ## O que você vê depois
 
 O que a v2 grava é o que a v1 grava para a mesma venda, e você lê do mesmo jeito em
@@ -1064,6 +1372,12 @@ O que a v2 grava é o que a v1 grava para a mesma venda, e você lê do mesmo je
   `totalWithTaxes`. Não some o `discountValue` do total aos descontos das linhas: o desconto de produto
   contaria duas vezes.
 - **Frete** em `payments.shippingCost[]`; **cobranças e gorjeta** em `payments.extraCharges[]`.
+- **Imposto de cada linha**: sem [arredondamento de valores](#configurações-da-conta) na sua conta,
+  o Fire não recalcula os seus impostos. Fora do Brasil, só se a base e o imposto de uma linha,
+  arredondados a 2 decimais, diferem em um centavo do seu preço, o Fire grava o imposto como preço −
+  base. Por exemplo, base 16,765 e imposto 2,515 (preço 19,28) arredondam para 16,77 + 2,52 = 19,29;
+  o Fire grava 16,77 + 2,51. Numa linha com vários impostos, o centavo é ajustado no de maior valor.
+  O total do pedido não muda.
 
 Duas configurações da conta mudam como os valores aparecem:
 
@@ -1085,7 +1399,7 @@ Duas configurações da conta mudam como os valores aparecem:
     <ResponseField name="id" type="string">ID do pedido no Fire. Use-o para consultar, atualizar ou cancelar o pedido.</ResponseField>
     <ResponseField name="external_order_id" type="string">O `order_code` que você enviou.</ResponseField>
     <ResponseField name="status" type="string">`COMPLETED` ou `OPEN`.</ResponseField>
-    <ResponseField name="payment_status" type="string">`SUCCEEDED` ou `PENDING`.</ResponseField>
+    <ResponseField name="payment_status" type="string">`SUCCEEDED`, `PENDING` ou `FAILED` (algum pagamento `REJECTED`, `FAILED` ou `CANCELLED`; o pedido fica `OPEN`). Veja [Pedido](#pedido).</ResponseField>
     <ResponseField name="business_day_date" type="string">Dia de negócio da loja, `YYYY-MM-DD`.</ResponseField>
     <ResponseField name="created_at" type="string">Data de criação no Fire (ISO 8601).</ResponseField>
     <ResponseField name="fiscal" type="object | null">
@@ -1101,34 +1415,49 @@ Duas configurações da conta mudam como os valores aparecem:
     <ResponseField name="warnings" type="string[]">
       O que você enviou e o Fire não gravou, cada um com o seu caminho no corpo e `[]` no lugar do
       índice (ex.: `"order_lines[].hash"`), sem repetir: os
-      [campos que não são mais usados](#campos-que-não-são-mais-usados). Sempre presente no `201`; vazio quando não houve nada. Não vem no `409`.
+      [campos que não são mais usados](#campos-que-não-são-mais-usados) e, em `/api/v2/pos/orders`, o que essa
+      entrada não grava (veja [Duas entradas, um contrato](#duas-entradas-um-contrato)). Sempre presente no `201`; vazio quando não houve nada. Não vem no `409`.
     </ResponseField>
   </Expandable>
 </ResponseField>
 
 ## Erros
 
-| HTTP | `error` / `code` | Quando |
-|---|---|---|
-| `400` | `VALIDATION_ERROR` | Falta um campo obrigatório ou ele tem outro tipo, um preço não é texto numérico, falta `order_code` ou chega `""`, não há pagamentos, o pedido não tem moeda, uma quantidade arredonda para 0, ou o corpo não pode ser lido. Os erros de forma trazem `details[]`, um elemento por problema; o corpo de [Injetar pedido](/pt/api-reference/orders) também cai aqui. Em `/api/v2/external/orders`, também se não chega o id do cliente ou chegam os dois headers de cliente. Em `/api/v2/pos/orders`, com `code: STORE_CODE_REQUIRED` se falta `store.code` |
-| `400` | `BUSINESS_ERROR` | Loja inativa ou dia de negócio fechado |
-| `400` | `BUSINESS_ERROR` + `details.code: ORDER_INVARIANT_VIOLATION` | O pedido não cumpre [uma das sete regras](#as-sete-regras) ou outra regra de validação ativada para o seu vendor (incluindo [`PRODUCT_TYPE_MISMATCH`](/pt/api-reference/inject-order-partners#rejeição-por-regras-de-validação)) em modo estrito |
-| `400` | `BUSINESS_ERROR` + `details.code: ORDER_POLICY_REJECTED` | Uma regra da [política de injeção](#políticas-de-injeção) da sua conta rejeitou a venda |
-| `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | Só com [numeração na injeção](/pt/api-reference/inject-order-partners#numeração-fiscal-na-injeção) e a política `REFUND`: o pedido não foi criado |
-| `404` | `NOT_FOUND` | A loja não existe, ou falta `store`, `store.code` ou `store.vendor_uid` |
-| `401` | `UNAUTHORIZED` | API key inválida, vencida ou revogada. Em `/api/v2/pos/orders`: token do turno vencido ou turno fechado |
-| `403` | `FORBIDDEN` | API key sem escopo `orders:write` ou não associada a um vendor. Em `/api/v2/pos/orders`: `STORE_CODE_MISMATCH` ou `STORE_VENDOR_MISMATCH` |
-| `409` | `CONFLICT` / `DUPLICATE_ORDER` | O pedido já existia para o seu vendor. `data` traz `id`, `externalOrderId` e `status` do existente |
+As rejeições possíveis, **na ordem em que são conferidas**. Responde a primeira que falha.
 
-As verificações correm nesta ordem, e responde a primeira que falha: forma, loja e dia de negócio, as
-sete regras e as demais regras de validação, política de injeção, numeração fiscal. Um pedido com um
-problema de regras e um de política recebe primeiro o `400` das regras. A verificação de duplicados
-acontece ao gravar o pedido, depois das regras e da política: reenviar um `order_code` que já existe,
-com um corpo que agora quebra uma regra em modo estrito, recebe esse `400`, não o `409`.
+| # | HTTP | `error` | `message` | Quando | Como corrigir | Reenviar? |
+|---|---|---|---|---|---|---|
+| 1 | `401` | `UNAUTHORIZED` | `API key required. Use x-api-key: pk_live_... header`, `Invalid API key format. Expected: pk_live_...` ou `Invalid or expired API key` | Falta a API key, ela não tem o formato ou não existe, venceu ou foi revogada. Em `/api/v2/pos/orders`: token do turno vencido ou turno fechado | Use uma key vigente | Não, até corrigir |
+| 2 | `403` | `FORBIDDEN` | `API key does not have required scope: orders:write. Available: …`, `Vendor-scoped API key required (accountId binding missing)` ou `API key must be bound to a vendor (vendorId binding missing)` | A key não tem o escopo `orders:write` ou não está associada a um vendor | Peça à conta uma key com escopo e vendor | Não |
+| 3 | `400` | `VALIDATION_ERROR` | `Datos de entrada inválidos`, com `details[]` | O corpo não cumpre a forma: um campo obrigatório falta ou tem outro tipo, um preço não é texto numérico, `order_code` é `""`, um limite de [Limites](#limites), uma cobrança `ROUNDING` mal montada, os valores de `PAYMENT_TAX` não coincidem, chega o corpo de [Injetar pedido](/pt/api-reference/orders), ou o corpo não é JSON válido. Em `/api/v2/external/orders`, também sem id de cliente ou com os dois headers de cliente (`customer_uid or anonymous_customer_uid is required`, `customer_uid and anonymous_customer_uid are mutually exclusive`) | Corrija o que diz cada elemento de `details[]` | Sim, com o corpo corrigido |
+| 4 | `400` | `VALIDATION_ERROR` | `The order has no currency: currency_code or order_lines[].price.unit_price[].currency_code is required` | O país do vendor não tem moeda e o corpo também não traz uma | Envie `currency_code` | Sim, corrigido |
+| 5 | `403` | `FORBIDDEN` | `store.vendor_uid does not belong to the API key account` | Em `/api/v2/external/orders`, `store.vendor_uid` é de outra conta que não a da sua API key | Use a key da conta dessa loja | Não |
+| 6 | `400` | `VALIDATION_ERROR` | `orderCode is required and must be a non-empty string` (sem `details[]`) | Falta `order_code` | Envie `order_code` | Sim, corrigido |
+| 7 | `400` | `VALIDATION_ERROR` | `Datos de entrada inválidos`, com `details[]` (`At least one payment method is required`) | Não há pagamentos. Os caminhos de `details[]` desta rejeição vêm com os nomes internos (`payments.paymentMethods`), não em snake_case | Envie pelo menos um pagamento | Sim, corrigido |
+| 8 | `404` | `NOT_FOUND` | `Store not found with ID K000` (com `store.code` vazio, `Store not found`) | A loja não existe para esse `store.code` e `store.vendor_uid`, ou falta um dos dois | Confira `store.code` e `store.vendor_uid` | Não, até corrigir |
+| 9 | `400` | `BUSINESS_ERROR` | `Store K000 is not active or not published. Status: …` ou `Store K000 business day is not open. Current BD date: … (closed)` | Loja inativa ou não publicada, ou dia de negócio fechado | Nada no corpo | Sim, quando o estado mudar |
+| 10 | `400` | `BUSINESS_ERROR` | `Store K000 is not selling on KIOSK/Dine-In at … (outside its sales windows)`, com `details.reason: "OUTSIDE_SALES_WINDOW"`, `storeCode`, `channel`, `service`, `judgedAt`, `judgedBy` e `salesWindows` | A conta rejeita vendas fora do horário e a venda chegou fora do horário da loja para o seu canal e serviço | Nada no corpo | Sim, dentro do horário |
+| 11 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_INVARIANT_VIOLATION` | `Order rejected — N problem(s). …` | Uma regra em `strict` (veja [As sete regras](#as-sete-regras) e [As demais regras](#as-demais-regras)) | Corrija o que diz cada elemento de `details.violations[]` | Sim, com o corpo corrigido e o mesmo `order_code` |
+| 12 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_POLICY_REJECTED` | `Order rejected by the injection policy. …` | Uma regra da [política de injeção](#políticas-de-injeção) rejeitou a venda | Só se a venda mudar (por exemplo, os dados do cliente) | Não com a mesma venda |
+| 13 | `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | — | Só com [numeração na injeção](/pt/api-reference/inject-order-partners#numeração-fiscal-na-injeção) e a política `REFUND`: o pedido não foi criado | Veja [Numeração fiscal](#numeração-fiscal) | Só com `requestStatus: FAILED_RETRYABLE` |
+| 14 | `409` | `CONFLICT`, `code: DUPLICATE_ORDER` | `Order with external id … already exists for this vendor.` | Já existe um pedido com esse `order_code` para o seu vendor. `data` traz `id`, `externalOrderId` e `status` do existente | Nada: o pedido já está lá | Não |
+| 15 | `500` / `503` | `INTERNAL_SERVER_ERROR` / `SERVICE_UNAVAILABLE` | Variável | Um erro do Fire. O `503` também pode chegar antes da linha 1, se o Fire não conseguir verificar a API key nesse momento | — | Sim, com espera |
+
+Em `/api/v2/pos/orders` também pode chegar `400` com `code: STORE_CODE_REQUIRED` (falta
+`store.code`) e `403` com `code: STORE_CODE_MISMATCH` ou `STORE_VENDOR_MISMATCH` (outra loja que não
+a do turno). Um pedido com um problema de regras e um de política recebe primeiro o `400` das regras.
+A verificação de duplicados acontece ao gravar o pedido, depois das regras e da política: reenviar um
+`order_code` que já existe, com um corpo que agora quebra uma regra em modo estrito, recebe esse
+`400`, não o `409`. Se a política rejeita uma venda que já existia, a resposta é o `409`.
 
 Num `VALIDATION_ERROR` com `details[]`, `message` é um texto fixo (`"Datos de entrada inválidos"`)
-qualquer que seja o seu idioma: leia `error` e `details[]`, não `message`. Sem `details[]` (falta
-`order_code`, o pedido não tem moeda), `message` diz o que falta.
+qualquer que seja o seu idioma: leia `error` e `details[]`, não `message`. Sem `details[]`, `message`
+diz o que falta: `orderCode is required and must be a non-empty string` se você não envia
+`order_code`, ou que o pedido não tem moeda. Um `order_code` enviado como `""` traz `details[]`
+(`order_code is required`).
+
+Esta entrada não responde `200` nem `422`: o cadastro novo é `201`, o duplicado `409`, e toda
+rejeição de forma ou de negócio `400`.
 
 ### Quando reenviar
 
@@ -1139,7 +1468,7 @@ qualquer que seja o seu idioma: leia `error` e `details[]`, não `message`. Sem 
 | `400` `VALIDATION_ERROR` ou `ORDER_INVARIANT_VIOLATION` | Corrija o corpo e reenvie com o mesmo `order_code`. Um reenvio idêntico falha igual. |
 | `400` `ORDER_POLICY_REJECTED` | Não reenvie a mesma venda. Se cobrou, devolva o dinheiro e reporte a [venda perdida](/pt/api-reference/lost-sales). |
 | `400` `FISCAL_NUMBERING_FAILED` | Devolva o dinheiro e reporte a [venda perdida](/pt/api-reference/lost-sales#se-o-seu-vendor-numera-na-injeção). Reenviar com o mesmo `order_code` é seguro (não gasta outro número) e só faz sentido com `requestStatus: FAILED_RETRYABLE`. |
-| `400` por loja inativa ou dia fechado | Reenvie quando o estado mudar. |
+| `400` por loja inativa, dia fechado ou fora do horário de venda | Reenvie quando o estado mudar. |
 | `500`, `503` | Reenvie com espera. É seguro: se o pedido já tinha entrado, a resposta é `409`. |
 
 <Info>
@@ -1166,7 +1495,7 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
       "item_description": "12 Tiras de Frango",
       "item_type": "PRODUCT",
       "quantity": "1",
-      "price": { "unit_price": [{ "net_price": "64.90", "discount_value": "0", "discounts": [], "subtotal_before_taxes": "64.90", "taxes": [], "taxes_value": "0", "gross_price": "64.90" }] },
+      "price": { "unit_price": [{ "currency_code": "BRL", "net_price": "64.90", "discount_value": "0", "discounts": [], "subtotal_before_taxes": "64.90", "taxes": [], "taxes_value": "0", "gross_price": "64.90" }] },
       "modifier_groups": []
     }],
     "payment_methods": [{
@@ -1271,6 +1600,23 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
 }
 ```
 
+```json 201 PDV do Fire
+{
+  "success": true,
+  "data": {
+    "id": "0b7d4c1e-8f2a-4e6b-9c3d-5a1f2e7b9c40",
+    "external_order_id": "K000-POS-1-000127",
+    "status": "COMPLETED",
+    "payment_status": "SUCCEEDED",
+    "business_day_date": "2026-12-16",
+    "created_at": "2026-12-16T17:30:01.120Z",
+    "fiscal": null,
+    "policy": { "injection": null },
+    "warnings": ["device.platform"]
+  }
+}
+```
+
 ```json 409
 {
   "success": false,
@@ -1278,6 +1624,30 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
   "code": "DUPLICATE_ORDER",
   "message": "Order with external id BR-K000-05-1793063248 already exists for this vendor.",
   "data": { "id": "6f1c2b9e-3a1d-4c55-9b7e-0d2f6a7c8e10", "externalOrderId": "BR-K000-05-1793063248", "status": "COMPLETED" }
+}
+```
+
+```json 401
+{
+  "success": false,
+  "error": "UNAUTHORIZED",
+  "message": "Invalid or expired API key"
+}
+```
+
+```json 403
+{
+  "success": false,
+  "error": "FORBIDDEN",
+  "message": "store.vendor_uid does not belong to the API key account"
+}
+```
+
+```json 404
+{
+  "success": false,
+  "error": "NOT_FOUND",
+  "message": "Store not found with ID K000"
 }
 ```
 
