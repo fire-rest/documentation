@@ -1073,7 +1073,8 @@ não é 19% da base enviada.
 A correção é `subtotal_before_taxes: "100.00"`; `taxes_value` e `gross_price` ficam como estavam.
 
 Se a sua conta não o rejeitar (as regras em `observe` ou `off`), a venda é gravada como chegou: base
-119,00 e imposto 0. Os 19,00 de imposto se perdem nos relatórios e no documento fiscal.
+119,00 e imposto 0. Os 19,00 de imposto se perdem nos relatórios e no documento fiscal. Em `observe`,
+o `201` o devolve em `findings`; em `off`, não há aviso.
 
 E por um desconto no total com o imposto dentro (produtos de 100 + 19%, `total: "23.80"`, `taxes_value: "0"`):
 
@@ -1480,7 +1481,7 @@ Cada regra é julgada em um de três modos:
 | Modo | O que acontece |
 |---|---|
 | `strict` | O pedido é **rejeitado** com `400` e nada é gravado |
-| `observe` | O pedido **entra** (`201`) e o achado fica registrado para a sua conta revisar |
+| `observe` | O pedido **entra** (`201`), o achado volta em `findings` e fica registrado para a sua conta revisar |
 | `off` | A regra não é conferida |
 
 **Quem configura.** O modo de cada regra é definido pela sua conta no Fire, por vendor e, se ela
@@ -1507,11 +1508,11 @@ v1. As demais seguem sempre a configuração da v1 (veja
 Um valor mal carregado na configuração nunca coloca uma regra em `strict`: o Fire o trata como
 `observe`. Uma regra da v2 mal escrita é ignorada e vale o modo geral do vendor.
 
-**O que acontece em cada modo.** Em `observe`, a venda entra com `201` e a resposta não traz o
-achado: ele fica registrado para a conta revisar no Fire. **O integrador não fica sabendo pela API**:
-`warnings` só lista os campos ignorados, e hoje nenhuma resposta traz os achados em `observe`. Para
-vê-los enquanto integra, peça à conta que coloque as regras em `strict` para o seu vendor no ambiente
-de testes: assim cada diferença volta como `400`. Em `strict`, basta um achado em `strict` para
+**O que acontece em cada modo.** Em `observe`, a venda entra com `201` e o achado volta em
+`data.findings`, com a mesma forma de um elemento de `violations[]` do `400` abaixo; ele também fica
+registrado para a conta revisar no Fire. Corrija-o antes que a conta passe essa regra para `strict`:
+a partir daí, o mesmo corpo é rejeitado. As regras em `off` não produzem nada. `warnings` é outra
+coisa: só lista os campos que o Fire ignorou. Em `strict`, basta um achado em `strict` para
 rejeitar o pedido inteiro com o `400` abaixo, mesmo que outras regras estejam em `observe`. O pedido
 não é gravado, não é numerado e a requisição fica registrada com o motivo.
 
@@ -1751,7 +1752,7 @@ certificar.
 
 | Configuração | O que faz | Padrão | O que você vê |
 |---|---|---|---|
-| Modo das regras (por vendor, regra e canal) | Decide se cada regra está em `off`, `observe` ou `strict` (veja [Como são julgadas](#como-são-julgadas)) | `off` | `201` sem mudanças em `observe`; `400` `ORDER_INVARIANT_VIOLATION` em `strict` |
+| Modo das regras (por vendor, regra e canal) | Decide se cada regra está em `off`, `observe` ou `strict` (veja [Como são julgadas](#como-são-julgadas)) | `off` | `201` com o achado em `findings` em `observe`; `400` `ORDER_INVARIANT_VIOLATION` em `strict` |
 | [Política de injeção](#políticas-de-injeção) da v2 (por vendor) | Regras da conta que aceitam, marcam ou rejeitam uma venda. É separada da política da v1 | Sem regras: tudo entra | `policy.injection` no `201`, ou `400` `ORDER_POLICY_REJECTED` |
 | Vendas fora do horário (por vendor) | O que fazer com uma venda que chega fora do horário de venda da loja para o seu canal e serviço: `accept`, `flag` ou `reject`. É julgada com a hora em que o Fire recebe o pedido, com 5 minutos de tolerância depois do fechamento de cada faixa. Uma loja sem horário ou sem fuso horário sempre está dentro | `accept`: não é conferido | `accept` e `flag`: `201` (com `flag` o pedido fica marcado para a conta). `reject`: `400` `BUSINESS_ERROR` com `details.reason: "OUTSIDE_SALES_WINDOW"` |
 | Loja ativa e dia de negócio | A loja tem que estar ativa e publicada, e com o dia de negócio aberto. Não pode ser desligada | Sempre | `400` `BUSINESS_ERROR` |
@@ -1820,7 +1821,16 @@ Duas configurações da conta mudam como os valores aparecem:
       O que você enviou e o Fire não gravou, cada um com o seu caminho no corpo e `[]` no lugar do
       índice (ex.: `"order_lines[].hash"`), sem repetir: os
       [campos que não são mais usados](#campos-que-não-são-mais-usados) e, em `/api/v2/pos/orders`, o que essa
-      entrada não grava (veja [Duas entradas, um contrato](#duas-entradas-um-contrato)). Sempre presente no `201`; vazio quando não houve nada. Não vem no `409`.
+      entrada não grava (veja [Duas entradas, um contrato](#duas-entradas-um-contrato)). Só lista campos
+      ignorados: os achados das regras vão em `findings`. Sempre presente no `201`; vazio quando não houve nada. Não vem no `409`.
+    </ResponseField>
+    <ResponseField name="findings" type="object[]">
+      Os achados das regras em `observe` (veja [Como são julgadas](#como-são-julgadas)): a venda
+      entrou mesmo assim, mas o corpo não fecha e a conta pode passar essa regra para `strict` a
+      qualquer momento. Cada elemento tem a mesma forma de um de `details.violations[]` do
+      [400 de regras](#o-400): `invariant`, `category`, `path`, `expected`, `received`,
+      `difference` (`null` quando o valor não é um montante) e `message`; I6 acrescenta `lines`. As
+      regras em `off` não produzem nada. Sempre presente no `201`; vazio quando não houve nada. Não vem no `409`.
     </ResponseField>
   </Expandable>
 </ResponseField>
@@ -1833,11 +1843,11 @@ As rejeições possíveis, **na ordem em que são conferidas**. Responde a prime
 |---|---|---|---|---|---|---|
 | 1 | `401` | `UNAUTHORIZED` | `API key required. Use x-api-key: pk_live_... header`, `Invalid API key format. Expected: pk_live_...` ou `Invalid or expired API key` | Falta a API key, ela não tem o formato ou não existe, venceu ou foi revogada. Em `/api/v2/pos/orders`: token do turno vencido ou turno fechado | Use uma key vigente | Não, até corrigir |
 | 2 | `403` | `FORBIDDEN` | `API key does not have required scope: orders:write. Available: …`, `Vendor-scoped API key required (accountId binding missing)` ou `API key must be bound to a vendor (vendorId binding missing)` | A key não tem o escopo `orders:write` ou não está associada a um vendor | Peça à conta uma key com escopo e vendor | Não |
-| 3 | `400` | `VALIDATION_ERROR` | `Datos de entrada inválidos`, com `details[]` | O corpo não cumpre a forma: um campo obrigatório falta ou tem outro tipo, um preço não é texto numérico, `order_code` é `""`, um limite de [Limites](#limites), uma cobrança `ROUNDING` mal montada, os valores de `PAYMENT_TAX` não coincidem, chega o corpo de [Injetar pedido](/pt/api-reference/orders), ou o corpo não é JSON válido. Em `/api/v2/external/orders`, também sem id de cliente ou com os dois headers de cliente (`customer_uid or anonymous_customer_uid is required`, `customer_uid and anonymous_customer_uid are mutually exclusive`) | Corrija o que diz cada elemento de `details[]` | Sim, com o corpo corrigido |
+| 3 | `400` | `VALIDATION_ERROR` | `Invalid request body`, com `details[]` | O corpo não cumpre a forma: um campo obrigatório falta ou tem outro tipo, um preço não é texto numérico, `order_code` é `""`, um limite de [Limites](#limites), uma cobrança `ROUNDING` mal montada, os valores de `PAYMENT_TAX` não coincidem, chega o corpo de [Injetar pedido](/pt/api-reference/orders), ou o corpo não é JSON válido. Em `/api/v2/external/orders`, também sem id de cliente ou com os dois headers de cliente (`customer_uid or anonymous_customer_uid is required`, `customer_uid and anonymous_customer_uid are mutually exclusive`) | Corrija o que diz cada elemento de `details[]` | Sim, com o corpo corrigido |
 | 4 | `400` | `VALIDATION_ERROR` | `The order has no currency: currency_code or order_lines[].price.unit_price[].currency_code is required` | O país do vendor não tem moeda e o corpo também não traz uma | Envie `currency_code` | Sim, corrigido |
 | 5 | `403` | `FORBIDDEN` | `store.vendor_uid does not belong to the API key account` | Em `/api/v2/external/orders`, `store.vendor_uid` é de outra conta que não a da sua API key | Use a key da conta dessa loja | Não |
 | 6 | `400` | `VALIDATION_ERROR` | `orderCode is required and must be a non-empty string` (sem `details[]`) | Falta `order_code` | Envie `order_code` | Sim, corrigido |
-| 7 | `400` | `VALIDATION_ERROR` | `Datos de entrada inválidos`, com `details[]` (`At least one payment method is required`) | Não há pagamentos. Os caminhos de `details[]` desta rejeição vêm com os nomes internos (`payments.paymentMethods`), não em snake_case | Envie pelo menos um pagamento | Sim, corrigido |
+| 7 | `400` | `VALIDATION_ERROR` | `Invalid request body`, com `details[]` (`At least one payment method is required`) | Não há pagamentos. Os caminhos de `details[]` desta rejeição vêm com os nomes internos (`payments.paymentMethods`), não em snake_case | Envie pelo menos um pagamento | Sim, corrigido |
 | 8 | `404` | `NOT_FOUND` | `Store not found with ID K000` (com `store.code` vazio, `Store not found`) | A loja não existe para esse `store.code` e `store.vendor_uid`, ou falta um dos dois | Confira `store.code` e `store.vendor_uid` | Não, até corrigir |
 | 9 | `400` | `BUSINESS_ERROR` | `Store K000 is not active or not published. Status: …` ou `Store K000 business day is not open. Current BD date: … (closed)` | Loja inativa ou não publicada, ou dia de negócio fechado | Nada no corpo | Sim, quando o estado mudar |
 | 10 | `400` | `BUSINESS_ERROR` | `Store K000 is not selling on KIOSK/Dine-In at … (outside its sales windows)`, com `details.reason: "OUTSIDE_SALES_WINDOW"`, `storeCode`, `channel`, `service`, `judgedAt`, `judgedBy` e `salesWindows` | A conta rejeita vendas fora do horário e a venda chegou fora do horário da loja para o seu canal e serviço | Nada no corpo | Sim, dentro do horário |
@@ -1854,7 +1864,7 @@ A verificação de duplicados acontece ao gravar o pedido, depois das regras e d
 `order_code` que já existe, com um corpo que agora quebra uma regra em modo estrito, recebe esse
 `400`, não o `409`. Se a política rejeita uma venda que já existia, a resposta é o `409`.
 
-Num `VALIDATION_ERROR` com `details[]`, `message` é um texto fixo (`"Datos de entrada inválidos"`)
+Num `VALIDATION_ERROR` com `details[]`, `message` é um texto fixo (`"Invalid request body"`)
 qualquer que seja o seu idioma: leia `error` e `details[]`, não `message`. Sem `details[]`, `message`
 diz o que falta: `orderCode is required and must be a non-empty string` se você não envia
 `order_code`, ou que o pedido não tem moeda. Um `order_code` enviado como `""` traz `details[]`
@@ -1870,7 +1880,7 @@ Leia nesta ordem: `error`, depois `code` na raiz se vier, depois `details`.
 
 | Resposta | `error` | `code` na raiz | `details` | Onde está a causa |
 |---|---|---|---|---|
-| `400` de forma | `VALIDATION_ERROR` | — | **Array**: um elemento por problema, com `code`, `path` e `message` | Cada `details[].message` e o seu `path`. O `message` da raiz é fixo (`Datos de entrada inválidos`) |
+| `400` de forma | `VALIDATION_ERROR` | — | **Array**: um elemento por problema, com `code`, `path` e `message` | Cada `details[].message` e o seu `path`. O `message` da raiz é fixo (`Invalid request body`) |
 | `400` sem `order_code` ou sem moeda | `VALIDATION_ERROR` | — | — | `message` |
 | `400` de regras, política ou numeração | `BUSINESS_ERROR` | — | **Objeto** com `code` (`ORDER_INVARIANT_VIOLATION`, `ORDER_POLICY_REJECTED`, `FISCAL_NUMBERING_FAILED`) | `details.code` e o seu bloco: `violations[]`, `policy` ou `fiscal` |
 | `400` fora do horário | `BUSINESS_ERROR` | — | **Objeto** com `reason: "OUTSIDE_SALES_WINDOW"` | `details.reason` |
@@ -2024,7 +2034,8 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-10-27T01:08:00.405Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": []
+    "warnings": [],
+    "findings": []
   }
 }
 ```
@@ -2041,7 +2052,29 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-10-27T01:08:00.405Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": ["status", "vendor_uid", "order_lines[].hash", "payment_methods[].uid"]
+    "warnings": ["status", "vendor_uid", "order_lines[].hash", "payment_methods[].uid"],
+    "findings": []
+  }
+}
+```
+
+```json 201 com achados em observe
+{
+  "success": true,
+  "data": {
+    "id": "6f1c2b9e-3a1d-4c55-9b7e-0d2f6a7c8e10",
+    "external_order_id": "BR-K000-05-1793063248",
+    "status": "COMPLETED",
+    "payment_status": "SUCCEEDED",
+    "business_day_date": "2026-10-26",
+    "created_at": "2026-10-27T01:08:00.405Z",
+    "fiscal": null,
+    "policy": { "injection": null },
+    "warnings": [],
+    "findings": [
+      { "invariant": "I11", "category": "LINE_PRICE_MISMATCH", "path": "order_lines[0].price.unit_price[0].subtotal_before_taxes",
+        "expected": "70.00", "received": "100.00", "difference": "30.00", "message": "…" }
+    ]
   }
 }
 ```
@@ -2058,7 +2091,8 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-12-16T17:30:01.120Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": ["device.platform"]
+    "warnings": ["device.platform"],
+    "findings": []
   }
 }
 ```
@@ -2101,7 +2135,7 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
 {
   "success": false,
   "error": "VALIDATION_ERROR",
-  "message": "Datos de entrada inválidos",
+  "message": "Invalid request body",
   "details": [{ "code": "custom", "path": [], "message": "customer_uid or anonymous_customer_uid is required" }]
 }
 ```

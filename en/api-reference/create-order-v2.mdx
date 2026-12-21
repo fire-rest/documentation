@@ -1074,7 +1074,8 @@ that was sent.
 The fix is `subtotal_before_taxes: "100.00"`; `taxes_value` and `gross_price` stay as they were.
 
 If your account does not reject it (the rules in `observe` or `off`), the sale is stored as sent: base
-119.00 and tax 0. The 19.00 of tax is lost in reports and in the fiscal document.
+119.00 and tax 0. The 19.00 of tax is lost in reports and in the fiscal document. In `observe`, the
+`201` returns it to you in `findings`; in `off`, there is no notice.
 
 And for an order discount with the tax inside (100 + 19 % of products, `total: "23.80"`, `taxes_value: "0"`):
 
@@ -1479,7 +1480,7 @@ Each rule is judged in one of three modes:
 | Mode | What happens |
 |---|---|
 | `strict` | The order is **rejected** with `400` and nothing is stored |
-| `observe` | The order is **accepted** (`201`) and the finding is recorded for your account to review |
+| `observe` | The order is **accepted** (`201`), the finding comes back in `findings`, and it is recorded for your account to review |
 | `off` | The rule is not checked |
 
 **Who sets it.** Your account sets each rule's mode in Fire, per vendor and, if it wants, per
@@ -1506,11 +1507,11 @@ touching v1. The others always follow the v1 configuration (see
 A badly loaded value in the configuration never turns a rule `strict`: Fire treats it as
 `observe`. A badly written v2 rule is ignored and the vendor's general mode applies.
 
-**What happens in each mode.** In `observe`, the sale goes in with `201` and the response doesn't
-carry the finding: it is recorded for your account to review in Fire. **The integrator doesn't find
-out through the API**: `warnings` only lists ignored fields, and today no response carries the
-`observe` findings. To see them while you integrate, ask the account to set the rules to `strict` for
-your vendor in the testing environment: then every mismatch comes back as a `400`. In `strict`, one finding in `strict`
+**What happens in each mode.** In `observe`, the sale goes in with `201` and the finding comes back
+in `data.findings`, with the same shape as a `violations[]` entry of the `400` below; it is also
+recorded for your account to review in Fire. Fix it before the account turns that rule `strict`:
+from then on, the same body is rejected. Rules in `off` produce nothing. `warnings` is something
+else: it only lists the fields Fire ignored. In `strict`, one finding in `strict`
 is enough to reject the whole order with the `400` below, even if other rules are in `observe`. The
 order is not stored, not numbered, and the request is recorded with the reason.
 
@@ -1749,7 +1750,7 @@ integrator: ask your account which ones are on for your vendor before certifying
 
 | Setting | What it does | Default | What you see |
 |---|---|---|---|
-| Rule modes (per vendor, rule, and channel) | Decides whether each rule is `off`, `observe`, or `strict` (see [How they are judged](#how-they-are-judged)) | `off` | `201` unchanged in `observe`; `400` `ORDER_INVARIANT_VIOLATION` in `strict` |
+| Rule modes (per vendor, rule, and channel) | Decides whether each rule is `off`, `observe`, or `strict` (see [How they are judged](#how-they-are-judged)) | `off` | `201` with the finding in `findings` in `observe`; `400` `ORDER_INVARIANT_VIOLATION` in `strict` |
 | v2 [injection policy](#injection-policies) (per vendor) | Your account's rules that accept, flag, or reject a sale. It is separate from the v1 policy | No rules: everything goes in | `policy.injection` in the `201`, or `400` `ORDER_POLICY_REJECTED` |
 | Out-of-hours sales (per vendor) | What to do with a sale that arrives outside the store's sales hours for its channel and service: `accept`, `flag`, or `reject`. Judged with the time Fire receives the order, with 5 minutes of tolerance after each slot closes. A store without hours or without a time zone is always inside | `accept`: not checked | `accept` and `flag`: `201` (with `flag` the order is marked for your account). `reject`: `400` `BUSINESS_ERROR` with `details.reason: "OUTSIDE_SALES_WINDOW"` |
 | Active store and business day | The store must be active and published, with the business day open. It can't be turned off | Always | `400` `BUSINESS_ERROR` |
@@ -1817,8 +1818,17 @@ Two account settings change how the amounts look:
       What you sent and Fire did not store, each with its path in the body and `[]` instead of the
       index (e.g. `"order_lines[].hash"`), without repeats: the
       [fields no longer used](#fields-no-longer-used) and, on `/api/v2/pos/orders`, what that entry
-      doesn't store (see [Two entries, one contract](#two-entries-one-contract)). Always
-      present in the `201`; empty when there was nothing. Not present in the `409`.
+      doesn't store (see [Two entries, one contract](#two-entries-one-contract)). It only lists
+      ignored fields: rule findings go in `findings`. Always present in the `201`; empty when there
+      was nothing. Not present in the `409`.
+    </ResponseField>
+    <ResponseField name="findings" type="object[]">
+      The findings of rules in `observe` (see [How they are judged](#how-they-are-judged)): the sale
+      went in anyway, but the body doesn't add up and the account can turn that rule `strict` at any
+      time. Each entry has the same shape as one in `details.violations[]` of the
+      [rules 400](#the-400): `invariant`, `category`, `path`, `expected`, `received`, `difference`
+      (`null` when the value is not an amount), and `message`; I6 adds `lines`. Rules in `off`
+      produce nothing. Always present in the `201`; empty when there was nothing. Not present in the `409`.
     </ResponseField>
   </Expandable>
 </ResponseField>
@@ -1831,11 +1841,11 @@ The possible rejections, **in the order they are checked**. The first one that f
 |---|---|---|---|---|---|---|
 | 1 | `401` | `UNAUTHORIZED` | `API key required. Use x-api-key: pk_live_... header`, `Invalid API key format. Expected: pk_live_...`, or `Invalid or expired API key` | The API key is missing, has the wrong format or doesn't exist, expired, or was revoked. On `/api/v2/pos/orders`: expired shift token or closed shift | Use a valid key | No, until fixed |
 | 2 | `403` | `FORBIDDEN` | `API key does not have required scope: orders:write. Available: …`, `Vendor-scoped API key required (accountId binding missing)`, or `API key must be bound to a vendor (vendorId binding missing)` | The key lacks the `orders:write` scope or is not bound to a vendor | Ask your account for a key with the scope and a vendor | No |
-| 3 | `400` | `VALIDATION_ERROR` | `Datos de entrada inválidos`, with `details[]` | The body breaks the shape: a required field is missing or has another type, a price is not numeric text, `order_code` is `""`, a cap from [Limits](#limits), a badly built `ROUNDING` charge, the `PAYMENT_TAX` amounts don't match, the [Inject order](/en/api-reference/orders) body arrives, or the body is not valid JSON. On `/api/v2/external/orders`, also without a customer id or with both customer headers (`customer_uid or anonymous_customer_uid is required`, `customer_uid and anonymous_customer_uid are mutually exclusive`) | Fix what each `details[]` entry says | Yes, with the body fixed |
+| 3 | `400` | `VALIDATION_ERROR` | `Invalid request body`, with `details[]` | The body breaks the shape: a required field is missing or has another type, a price is not numeric text, `order_code` is `""`, a cap from [Limits](#limits), a badly built `ROUNDING` charge, the `PAYMENT_TAX` amounts don't match, the [Inject order](/en/api-reference/orders) body arrives, or the body is not valid JSON. On `/api/v2/external/orders`, also without a customer id or with both customer headers (`customer_uid or anonymous_customer_uid is required`, `customer_uid and anonymous_customer_uid are mutually exclusive`) | Fix what each `details[]` entry says | Yes, with the body fixed |
 | 4 | `400` | `VALIDATION_ERROR` | `The order has no currency: currency_code or order_lines[].price.unit_price[].currency_code is required` | The vendor's country has no currency and the body doesn't carry one either | Send `currency_code` | Yes, fixed |
 | 5 | `403` | `FORBIDDEN` | `store.vendor_uid does not belong to the API key account` | On `/api/v2/external/orders`, `store.vendor_uid` belongs to an account other than your API key's | Use the key of that store's account | No |
 | 6 | `400` | `VALIDATION_ERROR` | `orderCode is required and must be a non-empty string` (no `details[]`) | `order_code` is missing | Send `order_code` | Yes, fixed |
-| 7 | `400` | `VALIDATION_ERROR` | `Datos de entrada inválidos`, with `details[]` (`At least one payment method is required`) | There are no payments. The `details[]` paths of this rejection use the internal names (`payments.paymentMethods`), not snake_case | Send at least one payment | Yes, fixed |
+| 7 | `400` | `VALIDATION_ERROR` | `Invalid request body`, with `details[]` (`At least one payment method is required`) | There are no payments. The `details[]` paths of this rejection use the internal names (`payments.paymentMethods`), not snake_case | Send at least one payment | Yes, fixed |
 | 8 | `404` | `NOT_FOUND` | `Store not found with ID K000` (with an empty `store.code`, `Store not found`) | The store doesn't exist for that `store.code` and `store.vendor_uid`, or one of them is missing | Check `store.code` and `store.vendor_uid` | No, until fixed |
 | 9 | `400` | `BUSINESS_ERROR` | `Store K000 is not active or not published. Status: …` or `Store K000 business day is not open. Current BD date: … (closed)` | Store inactive or unpublished, or business day closed | Nothing in the body | Yes, when the state changes |
 | 10 | `400` | `BUSINESS_ERROR` | `Store K000 is not selling on KIOSK/Dine-In at … (outside its sales windows)`, with `details.reason: "OUTSIDE_SALES_WINDOW"`, `storeCode`, `channel`, `service`, `judgedAt`, `judgedBy`, and `salesWindows` | Your account rejects out-of-hours sales and the sale arrived outside the store's hours for its channel and service | Nothing in the body | Yes, within the hours |
@@ -1852,7 +1862,7 @@ duplicate check happens when the order is stored, after the rules and the policy
 `order_code` that already exists, with a body that now breaks a rule in strict mode, gets that `400`,
 not the `409`. If the policy rejects a sale that already existed, the response is the `409`.
 
-In a `VALIDATION_ERROR` with `details[]`, `message` is a fixed text (`"Datos de entrada inválidos"`)
+In a `VALIDATION_ERROR` with `details[]`, `message` is a fixed text (`"Invalid request body"`)
 whatever your language: read `error` and `details[]`, not `message`. Without `details[]`, `message`
 says what is missing: `orderCode is required and must be a non-empty string` if you don't send
 `order_code`, or that the order has no currency. An `order_code` sent as `""` does carry `details[]`
@@ -1868,7 +1878,7 @@ Read in this order: `error`, then `code` at the root if present, then `details`.
 
 | Response | `error` | `code` at the root | `details` | Where the cause is |
 |---|---|---|---|---|
-| Shape `400` | `VALIDATION_ERROR` | — | **Array**: one entry per problem, with `code`, `path`, and `message` | Each `details[].message` and its `path`. The root `message` is fixed (`Datos de entrada inválidos`) |
+| Shape `400` | `VALIDATION_ERROR` | — | **Array**: one entry per problem, with `code`, `path`, and `message` | Each `details[].message` and its `path`. The root `message` is fixed (`Invalid request body`) |
 | `400` without `order_code` or without a currency | `VALIDATION_ERROR` | — | — | `message` |
 | Rules, policy, or numbering `400` | `BUSINESS_ERROR` | — | **Object** with `code` (`ORDER_INVARIANT_VIOLATION`, `ORDER_POLICY_REJECTED`, `FISCAL_NUMBERING_FAILED`) | `details.code` and its block: `violations[]`, `policy`, or `fiscal` |
 | Outside sales hours `400` | `BUSINESS_ERROR` | — | **Object** with `reason: "OUTSIDE_SALES_WINDOW"` | `details.reason` |
@@ -2022,7 +2032,8 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-10-27T01:08:00.405Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": []
+    "warnings": [],
+    "findings": []
   }
 }
 ```
@@ -2039,7 +2050,29 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-10-27T01:08:00.405Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": ["status", "vendor_uid", "order_lines[].hash", "payment_methods[].uid"]
+    "warnings": ["status", "vendor_uid", "order_lines[].hash", "payment_methods[].uid"],
+    "findings": []
+  }
+}
+```
+
+```json 201 with observe findings
+{
+  "success": true,
+  "data": {
+    "id": "6f1c2b9e-3a1d-4c55-9b7e-0d2f6a7c8e10",
+    "external_order_id": "BR-K000-05-1793063248",
+    "status": "COMPLETED",
+    "payment_status": "SUCCEEDED",
+    "business_day_date": "2026-10-26",
+    "created_at": "2026-10-27T01:08:00.405Z",
+    "fiscal": null,
+    "policy": { "injection": null },
+    "warnings": [],
+    "findings": [
+      { "invariant": "I11", "category": "LINE_PRICE_MISMATCH", "path": "order_lines[0].price.unit_price[0].subtotal_before_taxes",
+        "expected": "70.00", "received": "100.00", "difference": "30.00", "message": "…" }
+    ]
   }
 }
 ```
@@ -2056,7 +2089,8 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
     "created_at": "2026-12-16T17:30:01.120Z",
     "fiscal": null,
     "policy": { "injection": null },
-    "warnings": ["device.platform"]
+    "warnings": ["device.platform"],
+    "findings": []
   }
 }
 ```
@@ -2099,7 +2133,7 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
 {
   "success": false,
   "error": "VALIDATION_ERROR",
-  "message": "Datos de entrada inválidos",
+  "message": "Invalid request body",
   "details": [{ "code": "custom", "path": [], "message": "customer_uid or anonymous_customer_uid is required" }]
 }
 ```
