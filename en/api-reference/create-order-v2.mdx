@@ -25,6 +25,51 @@ contract, like any other system.
 Once created, the order follows the same lifecycle as any Fire order: taxes, business day, fiscal
 document, and [events](/en/events/overview).
 
+## Before you start
+
+To send your first sale you need an API key and your account's ids in Fire. They all come from Fire:
+don't make them up.
+
+### Environments
+
+| Environment | Base URL | What for |
+|---|---|---|
+| Testing | `https://stg.app.fire.rest` | Integrate and certify. Its sales are not real |
+| Production | `https://app.fire.rest` | Real sales |
+
+The path is the same in both: `POST {base URL}/api/v2/external/orders`. Each environment has its own
+keys, stores, menus, and ids: a testing key doesn't work in production, nor the other way around. The
+keys of both environments start with `pk_live_`: the prefix doesn't tell the environment.
+
+### The API key
+
+Your account's administrator creates it in the Fire dashboard of the environment (for testing,
+`https://stg.app.fire.rest`), under **Developers → API Management**, with a vendor selected and the
+`orders:write` scope. The steps are in [API keys](/en/api-keys). To read stores, channels, menus, and
+payment methods with the same key, also ask for `store:read`, `channels:read`, `menu:read`, and
+`payment-methods:read`.
+
+### Where each id comes from
+
+| Order field | Where it comes from |
+|---|---|
+| `store.vendor_uid` | Your API key's vendor: `vendorId` in [List stores](/en/api-reference/list-stores) or in [Channels config](/en/api-reference/channels-config). Its shape is `account.country.vendor` (`51.1.10`) |
+| `store.code` | The store's `storeCode` in [List stores](/en/api-reference/list-stores) |
+| `store.uid` | The store's `id` in [List stores](/en/api-reference/list-stores). Fire looks the store up by `store.code` and `store.vendor_uid`, not by this id |
+| `channel.code`, `channel.uid` | `code` and `uuid` of a channel in [Channels config](/en/api-reference/channels-config) |
+| `service.code`, `service.uid` | `code` and `uuid` of one of that channel's `fulfillmentTypes`, in the same response |
+| `order_lines[].item_id`, `item_type`, and `additional_info.externalCode` | The product's `productId`, `type`, and `additionalInfo.externalCode` in [Get menu](/en/api-reference/get-menu), for the sale's store, channel, and service. The same for each modifier |
+| `modifier_groups[].uid` | The group's `modifierId` in the same menu |
+| `device.uid` | The terminal's `id` in [List store terminals](/en/api-reference/list-store-terminals), if a terminal registered in Fire charges the sale. If not, a fixed identifier of your device |
+| `payment_methods[].method` | `code` of a method in [Payment method configuration (v2)](/en/api-reference/payment-methods-config-v2) |
+| `billing.gov_id_type` | The country's [document types catalog](/en/api-reference/fiscal-document-types) |
+| `order_code` | Your system generates it: unique per sale and per vendor |
+
+**The menu.** Fire publishes the menu of each store, channel, and service with the
+[`menu.updated`](/en/webhook-reference/menu-updated) event. You can also read it whenever you want
+with [Get menu](/en/api-reference/get-menu); [List menus](/en/api-reference/list-menus) tells which
+combinations have one. When the menu changes, read the ids again.
+
 ## Two entries, one contract
 
 | Entry | Who uses it | How it authenticates |
@@ -93,6 +138,18 @@ arrives, or both headers arrive, the order is rejected with `400` `VALIDATION_ER
 id as an anonymous customer when the channel is `POS`, `KIOSK`, or `COUNTER`, and as a registered
 customer on the other channels.
 
+**If your channel doesn't register customers**, send an id anyway: the session's, the device's, or
+the sale's id in your system. Fire stores it as is, as a reference: it doesn't have to exist in Fire
+and it isn't looked up in any customer registry. The header's name doesn't change how it is stored;
+the channel decides.
+
+<Warning>
+  `customer_uid` and `anonymous_customer_uid` have an underscore. Some proxies and load balancers
+  silently drop headers with underscores (for example, nginx with its default configuration); then
+  no id reaches Fire and the response is `400`. If your call goes through one, send the id in
+  `customer.uid`. See the **App with customer header** example among the request examples.
+</Warning>
+
 <ParamField header="customer_uid" type="string">
   Identifier of a registered customer. It wins over `customer.uid`. Don't send it together with
   `anonymous_customer_uid`.
@@ -133,6 +190,14 @@ Shape caps. Going over one gets `400` `VALIDATION_ERROR` with `details[]`.
 | `details.payment_method_code` | Up to 50 characters |
 | `extra_charges[].code` | Not empty if sent |
 
+Besides these caps, Fire doesn't define today, for this entry, a rate limit (it doesn't answer
+`429`), its own maximum time, or its own maximum body size. A sale numbered at injection waits for
+the numbering inside the same request, so it takes longer than one that isn't numbered. If you cut the
+call before the response, retry with the same `order_code` (see [When to retry](#when-to-retry)).
+
+Fire doesn't publish today a formal schema (OpenAPI or JSON Schema) of this body either: the reference
+is this page.
+
 ## Body
 
 Fire calculates line totals (unit price × quantity) and order totals; you send only the unit price
@@ -142,6 +207,16 @@ of each line.
 validation (`400` `VALIDATION_ERROR` with `details[]`, one entry per problem and its `path`); a few
 fields are checked right after it, and the table in [Errors](#errors) says which response each one
 gives. Inside an object, `required` applies when you send that object.
+
+Four pieces of data are required even though the shape validation doesn't check them. If they are
+missing, the response is not the shape one:
+
+| Missing | Response |
+|---|---|
+| `order_code` | `400` `VALIDATION_ERROR` without `details[]`: `orderCode is required and must be a non-empty string` |
+| The customer id (a header or `customer.uid`), on `/api/v2/external/orders` | `400` `VALIDATION_ERROR` with `details[]`: `customer_uid or anonymous_customer_uid is required` |
+| `store`, `store.code`, or `store.vendor_uid` | `404` `NOT_FOUND`: `Store not found…` |
+| `payment_methods` | `400` `VALIDATION_ERROR` with `details[]`: `At least one payment method is required`, with internal paths |
 
 ### Order
 
@@ -183,7 +258,7 @@ the order stays open (`OPEN`) and is charged later with
   Sales channel. **Recommended: send it always.** Without it, the order is stored with no channel:
   the account's per-channel rules don't apply and the customer is stored as registered.
   <Expandable title="channel">
-    <ParamField body="code" type="string" required>Channel code (e.g. `POS`, `KIOSK`, `APP`). It is the channel the order is stored with, and the one the account's per-channel rules use. It accepts `""`, which is the same as sending no channel.</ParamField>
+    <ParamField body="code" type="string" required>Channel code (e.g. `POS`, `KIOSK`, `APP`). It is the channel the order is stored with, and the one the account's per-channel rules use. It accepts `""`, which is the same as sending no channel. Fire doesn't validate it against a list, but the per-channel rules (rule modes, sales hours, charges, deferred payment) only apply if it matches the `code` of a channel of your vendor in [Channels config](/en/api-reference/channels-config). Use that value as is.</ParamField>
     <ParamField body="uid" type="string">Channel UID in Fire.</ParamField>
     <ParamField body="metadata" type="object">Free channel data.</ParamField>
   </Expandable>
@@ -193,7 +268,7 @@ the order stays open (`OPEN`) and is charged later with
   Sale service. **Recommended: send it always.** Without it, Fire stores the service as `delivery` or
   `pickup`, according to `fulfillment.method`.
   <Expandable title="service">
-    <ParamField body="code" type="string" required>Service code (e.g. `Dine-In`, `Takeaway`, `DRIVE_THRU`). The account's per-service rules use it too.</ParamField>
+    <ParamField body="code" type="string" required>Service code (e.g. `Dine-In`, `Takeaway`, `DRIVE_THRU`). The account's per-service rules use it too: use the `code` of one of the channel's `fulfillmentTypes` in [Channels config](/en/api-reference/channels-config).</ParamField>
     <ParamField body="uid" type="string | number">Service UID in Fire.</ParamField>
     <ParamField body="metadata" type="object">Free service data.</ParamField>
   </Expandable>
@@ -278,13 +353,18 @@ the order stays open (`OPEN`) and is charged later with
     <ParamField body="gov_id_number" type="string" required>Buyer's document number.</ParamField>
     <ParamField body="business_name" type="string">Business name.</ParamField>
     <ParamField body="phone" type="string">Billing phone.</ParamField>
-    <ParamField body="email" type="string">Billing email.</ParamField>
+    <ParamField body="email" type="string">Billing email. It is stored, but **the fiscal document is not sent to this email**: it goes to `customer.email`.</ParamField>
     <ParamField body="address" type="string">Fiscal address. Used when `additional_info.fiscal` brings none.</ParamField>
     <ParamField body="external_id" type="string">Buyer id in your system.</ParamField>
     <ParamField body="additional_info" type="object">Free data. `additional_info.fiscal` is the buyer's fiscal address block.</ParamField>
     <ParamField body="location_info" type="object">The recipient's city and country (`{ city, country }`, copied from [Cities](/en/api-reference/list-cities)). Events carry it as `client.billingInformation.locationInfo`; it never rejects the order.</ParamField>
   </Expandable>
 </ParamField>
+
+<Warning>
+  The email the fiscal document goes to is `customer.email`, not `billing.email`. If the buyer wants
+  their document by email, send it in `customer.email`.
+</Warning>
 
 ### Metadata
 
@@ -302,6 +382,9 @@ the order stays open (`OPEN`) and is charged later with
       (`description`, `scope`, `type`, `item_id`, `line_hash`, `percentage`, `value`, `base_value`,
       `amount`). Events carry them as the order's coupons (`marketing.coupons`, with `code` — or `id`
       — as `rewardId`). They describe the discount; the money comes from the lines and `discounts[]`.
+      **Every coupon goes here**: a line's `benefit_code` that isn't in this list is not stored as a
+      coupon (rule I19), and a coupon with `additional_info.scope: "product"` has to be in some line's
+      `benefit_code` (rule I20). See [Coupons](#coupons).
     </ParamField>
     <ParamField body="fiscal" type="object">
       Brazil, when you send the taxes: the order-level fiscal totals, **the same shape as
@@ -325,12 +408,15 @@ the order stays open (`OPEN`) and is charged later with
   <Expandable title="order_lines[]">
     <ParamField body="item_id" type="string" required>Product UID in the catalog.</ParamField>
     <ParamField body="item_description" type="string" required>Product name.</ParamField>
-    <ParamField body="item_type" type="string" required>`PRODUCT`, `COMBO`, `MODIFIER`, `PACKAGING`, `SHIPPING_FEE`, `TIP`, or `EXTRA_CHARGES`. When the product is in the synchronized menu, the type Fire stores comes from the menu.</ParamField>
+    <ParamField body="item_type" type="string" required>`PRODUCT`, `COMBO`, `MODIFIER`, `PACKAGING`, `SHIPPING_FEE`, `TIP`, or `EXTRA_CHARGES`. When the product is in the synchronized menu, the type Fire stores comes from the menu. `SHIPPING_FEE`, `TIP`, and `EXTRA_CHARGES` are accepted for v1 compatibility, but a line with that type is just another product: it adds to the order total and goes into the fiscal document's base. Shipping, tips, and charges go in `shipping_cost[]` and `extra_charges[]` (see [Shipping and extra charges](#shipping-and-extra-charges)).</ParamField>
     <ParamField body="quantity" type="string" required>Quantity: text of a positive integer (`"1"`). Line total = unit price × quantity.</ParamField>
     <ParamField body="selected_currency" type="string">Line currency. Optional: Fire uses the order's currency. If you send it, three uppercase letters or `Points`; another value gets `400` `VALIDATION_ERROR`.</ParamField>
     <ParamField body="price" type="object" required>
       Unit price only: `unit_price[]`, with at least one entry. Fire uses the first one as the
-      sale price. See [Unit price](#unit-price).
+      sale price. Send **a single entry**. A second entry only makes sense in another currency
+      (`Points`, the price in points): Fire adds it to a separate total in that currency. A second entry
+      in the same currency is also added to the order total, which then no longer matches the line. See
+      [Unit price](#unit-price).
     </ParamField>
     <ParamField body="modifier_groups" type="object[]" required>
       Modifier groups. `[]` if there are none. Each group: `uid` and `description` (non-empty text,
@@ -341,10 +427,10 @@ the order stays open (`OPEN`) and is charged later with
       the totals.
       A combo is sent with the price on the line, or with the container at 0 and the price on the
       components. The component's `quantity` is already the total one (for 2 combos with 1 drink
-      each, `"2"`).
+      each, `"2"`). See the [Combo](#combo) example.
     </ParamField>
     <ParamField body="comment" type="string">Line comment.</ParamField>
-    <ParamField body="additional_info" type="object | null">Product codes and data. Fire stores these keys: `code` (line only), `externalCode` (`external_code` is also accepted), `ncm`, `benefit_code` (links the line to a coupon in `metadata.benefits`) and, in Brazil, `fiscal` (the product's fiscal classification block: `ncm`, `cfop`, `csosn`, `cest`, `vTotTrib`). Other keys are not stored.</ParamField>
+    <ParamField body="additional_info" type="object | null">Product codes and data. Fire stores these keys: `code` (line only), `externalCode` (`external_code` is also accepted), `ncm`, `benefit_code` (links the line to a coupon in `metadata.benefits`) and, in Brazil, `fiscal` (the product's fiscal classification block: `ncm`, `cfop`, `csosn`, `cest`, `vTotTrib`). Other keys are not stored. **Always send `externalCode`**: it is the product's code in the menu (`additionalInfo.externalCode` in [Get menu](/en/api-reference/get-menu)). The shape validation doesn't require it, but rule [I7](#the-other-rules) checks it on every line: with I7 in `strict`, a line without it rejects the sale with `400`.</ParamField>
   </Expandable>
 </ParamField>
 
@@ -384,7 +470,7 @@ line total            = gross_price × quantity                (Fire calculates 
     <ParamField body="discounts" type="object[]">
       The detail of the product discount. **Required when `discount_value` is greater than 0.** See [Product discount](#product-discount).
       <Expandable title="discounts[]">
-        <ParamField body="priority" type="string" required>Application order when several stack. Example: `"1"`.</ParamField>
+        <ParamField body="priority" type="string" required>Application order when several stack. Example: `"1"`. Fire sorts the entries by `priority` and chains them: each one's `net_price` is what is left after the previous ones, and Fire recomputes each entry's `net_price` and `net_price_after_discount` with the `discount_value` you sent. The discount's total doesn't change with the order; what changes is the stored detail of each entry, and the first one's `benefit_code` is the line's coupon if the line doesn't carry its own. Fire compares `priority` as text (`"10"` comes before `"2"`): use a single digit, or the same length with zeros (`"01"`, `"02"`).</ParamField>
         <ParamField body="type" type="string" required>`FIXED` or `PERCENTAGE`.</ParamField>
         <ParamField body="value" type="string" required>`FIXED`: the amount, equal to `discount_value`. `PERCENTAGE`: the percentage (`"30"` = 30 %).</ParamField>
         <ParamField body="net_price" type="string" required>Price without tax before this discount.</ParamField>
@@ -430,8 +516,12 @@ line total            = gross_price × quantity                (Fire calculates 
         <ParamField body="processor" type="string">Who processed the charge (`PIX`, `Tarjeta`, the aggregator). Sent as-is in the events; if missing or empty, Fire uses `method`. A PIX goes as `method: "DIGITAL"` + `processor: "PIX"`.</ParamField>
         <ParamField body="transaction_type" type="string">Example: `"CREDIT"`. Not stored in Brazil.</ParamField>
         <ParamField body="payment_method_code" type="string | null">
-          Marks the part of the payment a third party covers. Today `AGGREGATOR_DISCOUNT` is used. Up to
-          50 characters. Stored as the payment's `paymentMethodCode`.
+          The payment's code at the processor. Up to 50 characters. Stored as the payment's
+          `paymentMethodCode`. Fire doesn't publish a closed list: the only value with a meaning for Fire
+          is `AGGREGATOR_DISCOUNT`, which marks the part of the sale the aggregator pays (see
+          [Discount paid by an aggregator](#discount-paid-by-an-aggregator)). Any other value (for
+          example `ONLINE` or `MEAL_VOUCHER`) is stored as is and doesn't change how the sale is judged.
+          Don't confuse it with `method`: the account's payment method is `method`.
         </ParamField>
         <ParamField body="reference_number" type="string | null">
           <Tip>Since the Fire order contract, it is stored as it arrives, except on `/api/v2/pos/orders`.</Tip>
@@ -704,6 +794,209 @@ subtotal 200, discount 50 (30 + 20), tax 28.50 (13.30 + 19 − 3.80), and total 
 }
 ```
 
+### Order discount as a percentage
+
+An order discount as a percentage is computed on the **product base**: the sum of
+`subtotal_before_taxes × quantity` of every line, option, and component, after their own product
+discounts and without tax. Shipping and charges don't count. You compute the amount and send it in
+`total`; `percentage` is informative and Fire doesn't recompute it. The discount's tax is split by
+rate, as in [Several tax rates](#order-discount).
+
+Example: a burger of 100 with 19% VAT (119.00), a juice of 50 with 5% VAT (52.50), and a 10% coupon
+on the total.
+
+| Math | Amount |
+|---|---:|
+| Product base: 100 + 50 | 150.00 |
+| `total`: 10% of 150 | 15.00 |
+| Each rate's part: 15 × 100/150 and 15 × 50/150 | 10.00 and 5.00 |
+| `taxes_value`: 19% of 10 + 5% of 5 | 1.90 + 0.25 = 2.15 |
+| `total_with_taxes`: 15.00 + 2.15 | 17.15 |
+| Products: 119.00 + 52.50 | 171.50 |
+| **Order total** (I6): 171.50 − 15.00 − 2.15 | **154.35** |
+| Payments (P2) | 154.35 |
+
+```json body (fragment)
+{
+  "metadata": { "benefits": [{ "id": "BNF-0002", "code": "DESC10", "name": "10 % en tu compra",
+    "additional_info": { "scope": "order", "type": "PERCENTAGE", "percentage": "10", "base_value": "150.00", "amount": "15.00" } }] },
+  "order_lines": [
+    { "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+      "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-200" },
+      "price": { "unit_price": [{ "net_price": "100.00", "discount_value": "0", "discounts": [],
+        "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "19.00", "gross_price": "119.00" }] } },
+    { "item_id": "aaaaaaaa-0000-4000-8000-000000000003", "item_description": "Jugo natural", "item_type": "PRODUCT",
+      "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-410" },
+      "price": { "unit_price": [{ "net_price": "50.00", "discount_value": "0", "discounts": [],
+        "subtotal_before_taxes": "50.00", "taxes": [{ "name": "IVA", "percentage": "5" }], "taxes_value": "2.50", "gross_price": "52.50" }] } }
+  ],
+  "discounts": [{ "code": "DESC10", "description": "10 % en tu compra", "type": "PERCENTAGE", "percentage": "10",
+                  "total": "15.00", "taxes_value": "2.15", "total_with_taxes": "17.15" }],
+  "payment_methods": [{ "method": "CREDIT", "total": "154.35",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0009", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
+}
+```
+
+Fire stores `totals[0]` with subtotal 150, discount 15, tax 19.35 (19 + 2.50 − 2.15), and total
+154.35. If the 10% comes from a coupon, the coupon also goes in `metadata.benefits[]`, as here (see
+[Coupons](#coupons)).
+
+### Coupons
+
+A coupon has **a single path**:
+
+1. The coupon **always** goes in `metadata.benefits[]`, with its `code`. From there it comes out as
+   the order's coupon in the events (`marketing.coupons`). A coupon that isn't there is not stored as
+   a coupon.
+2. If the coupon is **for a product** (`additional_info.scope: "product"`), its `code` also goes in
+   `additional_info.benefit_code` of the line it applies to, or in
+   `price.unit_price[0].discounts[].metadata.benefit_code` of its discount. That links the line to the
+   coupon.
+3. If the coupon **takes money off**, the money goes in one of [the two discount forms](#discounts):
+   a product discount on the line, or an order discount in `discounts[]`.
+4. If the coupon **doesn't take money off** (a bigger product, points, a perk with no price), it goes
+   only in `metadata.benefits[]` and, if it is for a product, in the line's `benefit_code`. No
+   `discounts`: the lines go at their price.
+
+The [coupon rules](#coupon-rules) (I19 and I20) check steps 1 and 2. The `code` of an order discount
+(`discounts[].code`) doesn't count as a coupon: it is free text.
+
+**Product coupon with a discount.** 20% off the burger (100 + 19% VAT), next to fries of 40 at full
+price.
+
+```json body (fragment)
+{
+  "metadata": { "benefits": [{ "id": "BNF-0003", "code": "HAMB20", "name": "20 % en hamburguesas",
+    "additional_info": { "scope": "product", "type": "PERCENTAGE", "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "percentage": "20", "amount": "20.00" } }] },
+  "order_lines": [
+    { "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+      "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-200", "benefit_code": "HAMB20" },
+      "price": { "unit_price": [{ "net_price": "100.00", "discount_value": "20.00",
+        "discounts": [{ "priority": "1", "type": "PERCENTAGE", "value": "20", "net_price": "100.00", "discount_value": "20.00",
+                        "net_price_after_discount": "80.00", "metadata": { "benefit_code": "HAMB20" } }],
+        "subtotal_before_taxes": "80.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "15.20", "gross_price": "95.20" }] } },
+    { "item_id": "aaaaaaaa-0000-4000-8000-000000000004", "item_description": "Papas", "item_type": "PRODUCT",
+      "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-220" },
+      "price": { "unit_price": [{ "net_price": "40.00", "discount_value": "0", "discounts": [],
+        "subtotal_before_taxes": "40.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "7.60", "gross_price": "47.60" }] } }
+  ],
+  "payment_methods": [{ "method": "CREDIT", "total": "142.80",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0010", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
+}
+```
+
+| Math | Amount |
+|---|---:|
+| Burger: 100 − 20 = 80; 80 + 19% (15.20) | 95.20 |
+| Fries: 40 + 19% (7.60) | 47.60 |
+| **Order total** | **142.80** |
+| Payments (P2) | 142.80 |
+
+**Coupon with no money off.** A coupon that upsizes the drink at no cost: the line goes at its price,
+with no `discounts`, and the coupon only in `metadata.benefits[]` and in the line's `benefit_code`.
+
+```json body (fragment)
+{
+  "metadata": { "benefits": [{ "id": "BNF-0004", "code": "BEBIDAGRANDE", "name": "Bebida grande sin costo extra",
+    "additional_info": { "scope": "product", "type": "UPGRADE", "item_id": "aaaaaaaa-0000-4000-8000-000000000001" } }] },
+  "order_lines": [{
+    "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+    "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-200", "benefit_code": "BEBIDAGRANDE" },
+    "price": { "unit_price": [{ "net_price": "100.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "19.00", "gross_price": "119.00" }] }
+  }],
+  "payment_methods": [{ "method": "CREDIT", "total": "119.00",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0011", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
+}
+```
+
+The order total is 119.00 and the payments 119.00. A whole-order coupon with no money (for example,
+double points) goes the same way, with `scope: "order"` and no `benefit_code` on the lines.
+
+### Manual discount
+
+Fire has no "manual discount" type. A discount the cashier or the supervisor gives goes in one of
+[the two discount forms](#discounts), depending on what it applies to, and **without** a coupon in
+`metadata.benefits[]`: that is what sets it apart from a coupon.
+
+- In an **order discount**, use a `code` of your own system (for example `MANUAL`) and write the
+  reason and who authorized it in `description` (up to 500 characters). Fire stores both.
+- In a **product discount**, the detail goes in the line's `discounts[]`; its free `metadata` is not
+  stored (only `benefit_code` is read).
+- Who made the sale goes in `operator`. Fire has no other field for who authorized the discount.
+
+```json body (fragment)
+{
+  "operator": { "uid": "op-07", "name": "Supervisor 1", "session": { "uid": "shift-0002" } },
+  "order_lines": [{
+    "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+    "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-200" },
+    "price": { "unit_price": [{ "net_price": "100.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "19.00", "gross_price": "119.00" }] }
+  }],
+  "discounts": [{ "code": "MANUAL", "description": "Cortesía: pedido demorado. Autorizó Supervisor 1", "type": "FIXED",
+                  "total": "10.00", "taxes_value": "1.90", "total_with_taxes": "11.90" }],
+  "payment_methods": [{ "method": "CASH", "total": "107.10",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0012", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
+}
+```
+
+| Math | Amount |
+|---|---:|
+| Line: 100 + 19% | 119.00 |
+| Order discount (`total`) and its tax (19% of 10) | −10.00 − 1.90 |
+| **Order total** | **107.10** |
+| Payments (P2) | 107.10 |
+
+### Discount paid by an aggregator
+
+When the aggregator pays the discount (not the store), for Fire it is **not a discount**: the sale is
+at full price and the aggregator pays part of it. That part goes as one more payment, marked with
+`details.payment_method_code: "AGGREGATOR_DISCOUNT"`, and it counts in rule P2. If the store pays the
+discount, it goes in one of [the two discount forms](#discounts).
+
+- `channel.code` is the aggregator's channel in your account (in [Channels config](/en/api-reference/channels-config)).
+- `method` of both payments is the code of the aggregator's payment method in your account (in
+  [Payment method configuration (v2)](/en/api-reference/payment-methods-config-v2)), and `processor` the
+  aggregator.
+
+Example with a fictitious aggregator `DELIVERY_APP`: one line of 100 + 19% VAT (119.00); the customer
+pays 99.00 and the aggregator covers 20.00.
+
+```json body (fragment)
+{
+  "channel": { "code": "DELIVERY_APP" },
+  "service": { "code": "DELIVERY" },
+  "fulfillment": { "method": "DELIVERY" },
+  "order_lines": [{
+    "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+    "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-200" },
+    "price": { "unit_price": [{ "net_price": "100.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "19.00", "gross_price": "119.00" }] }
+  }],
+  "payment_methods": [
+    { "method": "DELIVERY_APP", "total": "99.00",
+      "details": { "processor": "DELIVERY_APP", "transaction_status": "APPROVED", "transaction_id": "DA-778812", "exact_payment": true,
+                   "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } },
+    { "method": "DELIVERY_APP", "total": "20.00",
+      "details": { "processor": "DELIVERY_APP", "payment_method_code": "AGGREGATOR_DISCOUNT", "transaction_status": "APPROVED",
+                   "transaction_id": "DA-778812-PROMO", "exact_payment": true,
+                   "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }
+  ]
+}
+```
+
+| Math | Amount |
+|---|---:|
+| **Order total**: 100 + 19% | **119.00** |
+| Customer payment | 99.00 |
+| `AGGREGATOR_DISCOUNT` payment | 20.00 |
+| Payments (P2): 99.00 + 20.00 | 119.00 |
+
 ### What is not accepted
 
 If the account judges these rules in strict mode, these bodies are rejected with `400` (see
@@ -853,6 +1146,10 @@ payments    = order total + shipping_cost[0].total + Σ extra_charges[].total   
   omit it, Fire classifies the charge by its `description` using your account's channel charge
   settings, and without a rule it is `OTHER`. `DONATION`, `PAYMENT_TAX`, and `ROUNDING` are only declared
   by you: the channel settings never assign them.
+- The **tip**, **shipping**, and **charges** always go here: a tip in `extra_charges[]` with
+  `type: "TIP"`, shipping in `shipping_cost[]`, and the other charges in `extra_charges[]` with their
+  `type`. Don't send them as lines with `item_type` `TIP`, `SHIPPING_FEE`, or `EXTRA_CHARGES`: a line
+  is a product, adds to the order total, and goes into the fiscal document's base.
 - A **donation** goes with the institution's tax ID in `code` and its name in `description`. A tip or
   a donation is not a sale: it carries no tax.
 - A **coupon that covers shipping** is shipping `0`, never a negative charge. A discount is never a
@@ -915,6 +1212,66 @@ rejected.
 
 Body fragments: they go with the rest of the fields of any order (`order_code`, `store`,
 `channel`…). The arithmetic is below each one.
+
+### Combo
+
+A combo is a line with `item_type: "COMBO"` (the product's `type` in the menu). Its components go in
+`modifier_groups[].selected_modifiers[]`, each with its menu `item_type` (`PRODUCT` in this example)
+and its **total** `quantity`: for 2 combos with one burger each, `"2"`. Fire doesn't split the price:
+each node carries its own and the line total is the sum of all of them. Put the price where the menu
+has it, in one of two ways:
+
+- **The price on the line** and the components at `0`, as in this example.
+- **The line at `0`** and the price on the components.
+
+Example: 2 combos of 10 + 19% VAT (11.90 each), with a burger and a soda.
+
+```json body (fragment)
+{
+  "order_lines": [{
+    "item_id": "aaaaaaaa-0000-4000-8000-000000000010", "item_description": "Combo Hamburguesa", "item_type": "COMBO",
+    "quantity": "2", "additional_info": { "externalCode": "C-100" },
+    "price": { "unit_price": [{
+      "net_price": "10.00", "discount_value": "0", "discounts": [],
+      "subtotal_before_taxes": "10.00", "taxes": [{ "name": "IVA", "percentage": "19" }],
+      "taxes_value": "1.90", "gross_price": "11.90"
+    }] },
+    "modifier_groups": [
+      { "uid": "grp-principal", "description": "Principal", "selected_modifiers": [{
+        "item_id": "aaaaaaaa-0000-4000-8000-000000000011", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+        "quantity": "2", "additional_info": { "externalCode": "P-201" }, "modifier_groups": [],
+        "price": { "unit_price": [{
+          "net_price": "0", "discount_value": "0", "discounts": [],
+          "subtotal_before_taxes": "0", "taxes": [{ "name": "IVA", "percentage": "19" }],
+          "taxes_value": "0", "gross_price": "0"
+        }] }
+      }] },
+      { "uid": "grp-bebida", "description": "Bebida", "selected_modifiers": [{
+        "item_id": "aaaaaaaa-0000-4000-8000-000000000012", "item_description": "Gaseosa", "item_type": "PRODUCT",
+        "quantity": "2", "additional_info": { "externalCode": "P-305" }, "modifier_groups": [],
+        "price": { "unit_price": [{
+          "net_price": "0", "discount_value": "0", "discounts": [],
+          "subtotal_before_taxes": "0", "taxes": [{ "name": "IVA", "percentage": "19" }],
+          "taxes_value": "0", "gross_price": "0"
+        }] }
+      }] }
+    ]
+  }],
+  "payment_methods": [{ "method": "CREDIT", "total": "23.80",
+    "details": { "transaction_status": "APPROVED", "transaction_id": "TX-0007", "exact_payment": true,
+                 "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } } }]
+}
+```
+
+| Math | Amount |
+|---|---:|
+| Combo: 10.00 + 19% (1.90) = 11.90 × 2 | 23.80 |
+| Components at 0 | 0.00 |
+| **Order total** | **23.80** |
+| Payments (P2) | 23.80 |
+
+With the line at `0` and the price on the components, the same sale is burger 7.00 + 1.33 = 8.33 and
+soda 3.00 + 0.57 = 3.57, each with `quantity: "2"`: 16.66 + 7.14 = **23.80**.
 
 ### Several payments, with change
 
@@ -1083,6 +1440,20 @@ If your account turns it on, **I18** (`ORDER_DISCOUNT_NOT_APPLIED`) also runs: t
 discount on the total in `discounts[]` but the lines already add up to the total, so the discount was not subtracted.
 It is not one of the seven rules: it is off by default and turned on per channel. `path` is `discounts`.
 
+### Coupon rules
+
+Besides the seven, v2 checks that coupons follow [the coupon path](#coupons). They judge the body you
+sent, like I10–I15, and follow the same mode:
+
+| Code | `category` | What it checks | `path` |
+|---|---|---|---|
+| I19 | `COUPON_NOT_DECLARED` | Every `benefit_code` of a line or a modifier (`additional_info.benefit_code`) or of a product discount (`price.unit_price[k].discounts[j].metadata.benefit_code`) exists as a `code` in `metadata.benefits[]`. If not, the order is stored without that coupon | The `benefit_code`'s path, e.g. `order_lines[0].additional_info.benefit_code` |
+| I20 | `PRODUCT_COUPON_WITHOUT_LINE` | Every coupon in `metadata.benefits[]` with `additional_info.scope` `"product"` (case-insensitive) is in the `benefit_code` of at least one line, modifier, or product discount | `metadata.benefits[i]` |
+
+The `code` of an order discount (`discounts[].code`) is not judged as a coupon: it is free text and it
+can be a [manual discount](#manual-discount). In I19 and I20 findings, `expected`, `received`, and
+`difference` are `null`: the coupon code goes in `message`.
+
 Example messages (the `message` of each violation):
 
 | Code | `message` |
@@ -1098,6 +1469,8 @@ Example messages (the `message` of each violation):
 | I15 | `the order discount tax is 1.00 but in Brazil an order discount carries no tax of its own: taxes_value must be 0.00.` |
 | I6 | `the products add up to 202.30; minus the order discount 20.00 and its tax 3.80 that is 178.50, but the order total is 178.00 (difference 0.50). Check the products and discounts[].` |
 | P2 | `the payments add up to 180.00 but the order total plus shipping and extra charges is 193.50.` |
+| I19 | `benefit_code "HAMB20" has no coupon in metadata.benefits[] with that code. Declare the coupon in metadata.benefits[] or the order is saved without it.` |
+| I20 | `product coupon "BEBIDAGRANDE" is not on any line: put its code in additional_info.benefit_code of the product it applies to (or in that product's discount metadata.benefit_code).` |
 
 ### How they are judged
 
@@ -1119,7 +1492,7 @@ like this:
 
 | Rule | Mode on v2 if the account set no v2 rule of its own |
 |---|---|
-| I10, I11, I12, I14, I15 | The vendor's general mode |
+| I10, I11, I12, I14, I15, I19, I20 | The vendor's general mode |
 | I6 | The mode I6 has on v1 (the general one, or its per-channel rule) |
 | P2 | The mode P2 has on v1, which is never `strict`: `observe` at most. Only a v2 rule of its own makes it `strict` |
 | I18 | `off`. Turned on only by an explicit rule, on v1 or v2 |
@@ -1127,14 +1500,17 @@ like this:
 | I8 | The v1 configuration, but never `strict`: `observe` at most |
 | I9 | `off`. Turned on only by an explicit v1 rule |
 
-Your account can change I6, I10, I11, I12, I14, I15, I18, and P2 per channel, for v2 only, without
+Your account can change I6, I10, I11, I12, I14, I15, I18, I19, I20, and P2 per channel, for v2 only, without
 touching v1. The others always follow the v1 configuration (see
 [Rejection by validation rules](/en/api-reference/inject-order-partners#rejection-by-validation-rules)).
 A badly loaded value in the configuration never turns a rule `strict`: Fire treats it as
 `observe`. A badly written v2 rule is ignored and the vendor's general mode applies.
 
 **What happens in each mode.** In `observe`, the sale goes in with `201` and the response doesn't
-carry the finding: it is recorded for your account to review. In `strict`, one finding in `strict`
+carry the finding: it is recorded for your account to review in Fire. **The integrator doesn't find
+out through the API**: `warnings` only lists ignored fields, and today no response carries the
+`observe` findings. To see them while you integrate, ask the account to set the rules to `strict` for
+your vendor in the testing environment: then every mismatch comes back as a `400`. In `strict`, one finding in `strict`
 is enough to reject the whole order with the `400` below, even if other rules are in `observe`. The
 order is not stored, not numbered, and the request is recorded with the reason.
 
@@ -1341,6 +1717,29 @@ turned on for your vendor:
 
 Branch on `fiscal.action`, not on the HTTP code. The failure codes and what to do with each one are
 in [Fiscal numbering at injection](/en/api-reference/inject-order-partners#fiscal-numbering-at-injection).
+
+The `FISCAL_NUMBERING_FAILED` `400` has the same envelope as the rules one: everything goes in
+`details`, and `message` is always `Could not number the sale`. Branch on
+`details.fiscal.failure.code`; `failure.message` is the text for the cashier and may come in Spanish.
+
+```json 400 — FISCAL_NUMBERING_FAILED
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Could not number the sale",
+  "details": {
+    "code": "FISCAL_NUMBERING_FAILED",
+    "orderCode": "K000-000128",
+    "externalOrderId": "K000-000128",
+    "fiscal": {
+      "action": "REFUND",
+      "requestStatus": "FAILED_RETRYABLE",
+      "failure": { "code": "PROVIDER_UNAVAILABLE", "message": "…" }
+    }
+  }
+}
+```
+
 A `FLAG` from the injection policy changes nothing fiscal: the sale is numbered as usual.
 
 ## Account settings
@@ -1442,7 +1841,7 @@ The possible rejections, **in the order they are checked**. The first one that f
 | 10 | `400` | `BUSINESS_ERROR` | `Store K000 is not selling on KIOSK/Dine-In at … (outside its sales windows)`, with `details.reason: "OUTSIDE_SALES_WINDOW"`, `storeCode`, `channel`, `service`, `judgedAt`, `judgedBy`, and `salesWindows` | Your account rejects out-of-hours sales and the sale arrived outside the store's hours for its channel and service | Nothing in the body | Yes, within the hours |
 | 11 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_INVARIANT_VIOLATION` | `Order rejected — N problem(s). …` | A rule in `strict` (see [The seven rules](#the-seven-rules) and [The other rules](#the-other-rules)) | Fix what each `details.violations[]` entry says | Yes, with the body fixed and the same `order_code` |
 | 12 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_POLICY_REJECTED` | `Order rejected by the injection policy. …` | A rule of the [injection policy](#injection-policies) rejected the sale | Only if the sale changes (for example, the customer's data) | Not with the same sale |
-| 13 | `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | — | Only with [numbering at injection](/en/api-reference/inject-order-partners#fiscal-numbering-at-injection) and the `REFUND` policy: the order was not created | See [Fiscal numbering](#fiscal-numbering) | Only with `requestStatus: FAILED_RETRYABLE` |
+| 13 | `400` | `BUSINESS_ERROR` + `details.code: FISCAL_NUMBERING_FAILED` | `Could not number the sale`, with `details.fiscal` | Only with [numbering at injection](/en/api-reference/inject-order-partners#fiscal-numbering-at-injection) and the `REFUND` policy: the order was not created | See [Fiscal numbering](#fiscal-numbering) | Only with `requestStatus: FAILED_RETRYABLE` |
 | 14 | `409` | `CONFLICT`, `code: DUPLICATE_ORDER` | `Order with external id … already exists for this vendor.` | An order with that `order_code` already exists for your vendor. `data` carries the existing order's `id`, `externalOrderId`, and `status` | Nothing: the order is there | No |
 | 15 | `500` / `503` | `INTERNAL_SERVER_ERROR` / `SERVICE_UNAVAILABLE` | Varies | A Fire error. The `503` can also come before row 1, if Fire can't verify the API key at that moment | — | Yes, with backoff |
 
@@ -1461,6 +1860,23 @@ says what is missing: `orderCode is required and must be a non-empty string` if 
 
 This entry doesn't answer `200` or `422`: a new order is `201`, a duplicate `409`, and every shape
 or business rejection `400`.
+
+### How to read an error
+
+Every error response carries `success: false`, `error`, and `message`. The rest depends on the case.
+Read in this order: `error`, then `code` at the root if present, then `details`.
+
+| Response | `error` | `code` at the root | `details` | Where the cause is |
+|---|---|---|---|---|
+| Shape `400` | `VALIDATION_ERROR` | — | **Array**: one entry per problem, with `code`, `path`, and `message` | Each `details[].message` and its `path`. The root `message` is fixed (`Datos de entrada inválidos`) |
+| `400` without `order_code` or without a currency | `VALIDATION_ERROR` | — | — | `message` |
+| Rules, policy, or numbering `400` | `BUSINESS_ERROR` | — | **Object** with `code` (`ORDER_INVARIANT_VIOLATION`, `ORDER_POLICY_REJECTED`, `FISCAL_NUMBERING_FAILED`) | `details.code` and its block: `violations[]`, `policy`, or `fiscal` |
+| Outside sales hours `400` | `BUSINESS_ERROR` | — | **Object** with `reason: "OUTSIDE_SALES_WINDOW"` | `details.reason` |
+| `400` for an inactive store or a closed day | `BUSINESS_ERROR` | — | — | `message` |
+| `400` `STORE_CODE_REQUIRED`, `403` `STORE_CODE_MISMATCH` or `STORE_VENDOR_MISMATCH` (only `/api/v2/pos/orders`) | `VALIDATION_ERROR` or `FORBIDDEN` | Yes | — | `code` |
+| `401`, `403`, `404` | `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND` | — | — | `message` |
+| `409` | `CONFLICT` | `DUPLICATE_ORDER` | — | `code`; `data` carries the order that already exists |
+| `500`, `503` | `INTERNAL_SERVER_ERROR`, `SERVICE_UNAVAILABLE` | Sometimes | Sometimes | `message`. Retry with a wait |
 
 ### When to retry
 
@@ -1505,6 +1921,31 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
       "method": "CREDIT",
       "total": "64.90",
       "details": { "processor": "Tarjeta", "transaction_status": "APPROVED", "transaction_type": "CREDIT", "transaction_id": "BR-K000-05-1793063248", "exact_payment": false, "tid": "TF000000", "authorization_code": "0000000000000", "reference_number": "123456", "transaction_date": { "date": "2026-10-26T22:08:00-03:00", "time_zone_name": "America/Sao_Paulo", "time_zone_type": "3" } }
+    }]
+  }'
+```
+
+```bash App with customer header
+curl -X POST https://stg.app.fire.rest/api/v2/external/orders \
+  -H "x-api-key: $FIRE_API_KEY" \
+  -H "anonymous_customer_uid: web-session-7f3a9c" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "order_code": "WEB-K000-000201",
+    "channel": { "code": "WEB" },
+    "service": { "code": "PICKUP" },
+    "store": { "uid": "0f8b6a52-2c1e-4d7a-9b3f-6e5d4c3b2a10", "code": "K000", "vendor_uid": "51.1.10" },
+    "fulfillment": { "method": "PICKUP" },
+    "device": { "uid": "web-shop", "platform": "web" },
+    "customer": { "name": "Ana", "last_name": "Díaz", "email": "ana@example.com" },
+    "order_lines": [{
+      "item_id": "aaaaaaaa-0000-4000-8000-000000000001", "item_description": "Hamburguesa", "item_type": "PRODUCT",
+      "quantity": "1", "modifier_groups": [], "additional_info": { "externalCode": "P-200" },
+      "price": { "unit_price": [{ "net_price": "100.00", "discount_value": "0", "discounts": [], "subtotal_before_taxes": "100.00", "taxes": [{ "name": "IVA", "percentage": "19" }], "taxes_value": "19.00", "gross_price": "119.00" }] }
+    }],
+    "payment_methods": [{
+      "method": "CREDIT", "total": "119.00",
+      "details": { "transaction_status": "APPROVED", "transaction_id": "TX-000201", "exact_payment": true, "transaction_date": { "date": "2026-12-16T12:30:00-05:00" } }
     }]
   }'
 ```
@@ -1660,6 +2101,24 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
   "error": "VALIDATION_ERROR",
   "message": "Datos de entrada inválidos",
   "details": [{ "code": "custom", "path": [], "message": "customer_uid or anonymous_customer_uid is required" }]
+}
+```
+
+```json 400 FISCAL_NUMBERING_FAILED
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Could not number the sale",
+  "details": {
+    "code": "FISCAL_NUMBERING_FAILED",
+    "orderCode": "K000-000128",
+    "externalOrderId": "K000-000128",
+    "fiscal": {
+      "action": "REFUND",
+      "requestStatus": "FAILED_RETRYABLE",
+      "failure": { "code": "PROVIDER_UNAVAILABLE", "message": "…" }
+    }
+  }
 }
 ```
 
