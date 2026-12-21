@@ -55,7 +55,7 @@ payment methods with the same key, also ask for `store:read`, `channels:read`, `
 |---|---|
 | `store.vendor_uid` | Your API key's vendor: `vendorId` in [List stores](/en/api-reference/list-stores) or in [Channels config](/en/api-reference/channels-config). Its shape is `account.country.vendor` (`51.1.10`) |
 | `store.code` | The store's `storeCode` in [List stores](/en/api-reference/list-stores) |
-| `store.uid` | The store's `id` in [List stores](/en/api-reference/list-stores). Fire looks the store up by `store.code` and `store.vendor_uid`, not by this id |
+| `store.uid` | The store's `id` in [List stores](/en/api-reference/list-stores): a UUID, such as `550e8400-e29b-41d4-a716-446655440000`. Fire doesn't look the store up with it (it uses `store.code` and `store.vendor_uid`) or validate it: it stores it with the order as a reference |
 | `channel.code`, `channel.uid` | `code` and `uuid` of a channel in [Channels config](/en/api-reference/channels-config) |
 | `service.code`, `service.uid` | `code` and `uuid` of one of that channel's `fulfillmentTypes`, in the same response |
 | `order_lines[].item_id`, `item_type`, and `additional_info.externalCode` | The product's `productId`, `type`, and `additionalInfo.externalCode` in [Get menu](/en/api-reference/get-menu), for the sale's store, channel, and service. The same for each modifier |
@@ -76,6 +76,12 @@ combinations have one. When the menu changes, read the ids again.
 |---|---|---|
 | `POST /api/v2/external/orders` | Any system other than the Fire POS: another POS, a kiosk, an app, a website, an aggregator, or your integration | A Fire API key, sent **from your server** |
 | `POST /api/v2/pos/orders` | The Fire POS (FIREPOS) only | The token of the shift open on the register, not an API key |
+
+<Info>
+  **One contract for every channel.** The channel is just a value in the body (`channel.code`): a
+  kiosk, an app, a website, an aggregator, or another POS send the same format. The examples on this
+  page change the channel, the service, and the payment, not the contract.
+</Info>
 
 Both take **the same body**, apply the same rules, and give **the same responses**. What changes is
 where the account, the store, the customer, and the currency come from:
@@ -147,7 +153,7 @@ the channel decides.
   `customer_uid` and `anonymous_customer_uid` have an underscore. Some proxies and load balancers
   silently drop headers with underscores (for example, nginx with its default configuration); then
   no id reaches Fire and the response is `400`. If your call goes through one, send the id in
-  `customer.uid`. See the **App with customer header** example among the request examples.
+  `customer.uid`. See the **Store pickup with customer header** example among the request examples.
 </Warning>
 
 <ParamField header="customer_uid" type="string">
@@ -250,7 +256,14 @@ the order stays open (`OPEN`) and is charged later with
 |---|---|---|
 | All `APPROVED` | `COMPLETED` | `SUCCEEDED` |
 | Any `REJECTED`, `FAILED`, or `CANCELLED` | `OPEN` | `FAILED` |
-| Any other case (some `PENDING`, or without `details`) | `OPEN` | `PENDING` |
+| Any other case (some `PENDING`, another value, or without `details`) | `OPEN` | `PENDING` |
+
+Fire compares `transaction_status` ignoring case and rejects no value: `AUTHORIZED`, `PAID`, or an
+empty text fall in the last row. An order with `payment_status: FAILED` follows the same path as a
+`PENDING` one: it's saved open, emits [`order.opened`](/en/events/order-opened) and not
+`order.completed`, isn't numbered, and can be charged later with
+[Confirm payment](/en/api-reference/confirm-payment). `FAILED` only records that a charge attempt
+failed.
 
 ### Channel, service, store, and delivery
 
@@ -281,7 +294,7 @@ the order stays open (`OPEN`) and is charged later with
   store (see [Two entries, one contract](#two-entries-one-contract)).
   <Expandable title="store">
     <ParamField body="code" type="string" required>Store code. Example: `"K000"`.</ParamField>
-    <ParamField body="uid" type="string" required>Store UID.</ParamField>
+    <ParamField body="uid" type="string" required>Store id: the `id` (UUID) from [List stores](/en/api-reference/list-stores). Example: `"550e8400-e29b-41d4-a716-446655440000"`. Fire doesn't look the store up with it or compare it with anything: it accepts any text, `""` included, and stores it with the order as a reference.</ParamField>
     <ParamField body="vendor_uid" type="string" required>Store vendor, `account.country.vendor`. Example: `"51.1.10"`. It tells apart stores with the same code in different countries.</ParamField>
     <ParamField body="name" type="string">Store name. Optional: Fire uses the store's name in Fire.</ParamField>
     <ParamField body="vendor_name" type="string">Vendor name.</ParamField>
@@ -509,7 +522,7 @@ line total            = gross_price × quantity                (Fire calculates 
       stored with `method` as the processor and the other data empty. That payment is not
       `APPROVED`: the order stays open, waiting to be charged.
       <Expandable title="details">
-        <ParamField body="transaction_status" type="string" required>`APPROVED` or `PENDING`. A `PENDING` payment leaves the order open, waiting to be charged.</ParamField>
+        <ParamField body="transaction_status" type="string" required>Charge status: `APPROVED` (charged), `PENDING` (to be charged), or `REJECTED`, `FAILED`, or `CANCELLED` (the charge didn't go through). Only `APPROVED` counts as charged: with any other value the order stays open. Fire doesn't check the value against a list and ignores case. Which state the order takes with each one: see [Order](#order).</ParamField>
         <ParamField body="transaction_id" type="string" required>Transaction id.</ParamField>
         <ParamField body="transaction_date" type="object" required>`date` (required: ISO 8601 with a zone, or epoch milliseconds; without a zone it is read as UTC), `time_zone_type` and `time_zone_name` (optional; not stored in Brazil).</ParamField>
         <ParamField body="exact_payment" type="boolean" required>`true` if the customer paid the exact amount.</ParamField>
@@ -1906,15 +1919,15 @@ Read in this order: `error`, then `code` at the root if present, then `details`.
 </Info>
 
 <RequestExample>
-```bash Kiosk (external)
+```bash Dine-in sale paid by card
 curl -X POST https://app.fire.rest/api/v2/external/orders \
   -H "x-api-key: $FIRE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "order_code": "BR-K000-05-1793063248",
-    "channel": { "uid": "c784d4ba-23c7-4929-b2f0-1a1960d9cdc2", "code": "KIOSK" },
-    "service": { "uid": "726c4892-48b9-45da-b066-2a8e83d2cb78", "code": "Dine-In" },
-    "store": { "uid": "11.6.1350.50", "code": "K000", "vendor_uid": "11.6.1350" },
+    "channel": { "uid": "3f2a1c7e-5b4d-4e8a-9c21-7d6e0f1a2b3c", "code": "KIOSK" },
+    "service": { "uid": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "code": "Dine-In" },
+    "store": { "uid": "550e8400-e29b-41d4-a716-446655440000", "code": "K000", "vendor_uid": "51.1.10" },
     "fulfillment": { "method": "KIOSK", "details": { "buzzer_name": "Cliente" } },
     "device": { "uid": "11111111-1111-4111-8111-111111111111", "name": "K000-KIOSK-5" },
     "customer": { "uid": "device-session-0001", "name": "CONSUMIDOR", "last_name": "FINAL" },
@@ -1935,7 +1948,7 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
   }'
 ```
 
-```bash App with customer header
+```bash Store pickup with customer header
 curl -X POST https://stg.app.fire.rest/api/v2/external/orders \
   -H "x-api-key: $FIRE_API_KEY" \
   -H "anonymous_customer_uid: web-session-7f3a9c" \
@@ -1944,7 +1957,7 @@ curl -X POST https://stg.app.fire.rest/api/v2/external/orders \
     "order_code": "WEB-K000-000201",
     "channel": { "code": "WEB" },
     "service": { "code": "PICKUP" },
-    "store": { "uid": "0f8b6a52-2c1e-4d7a-9b3f-6e5d4c3b2a10", "code": "K000", "vendor_uid": "51.1.10" },
+    "store": { "uid": "550e8400-e29b-41d4-a716-446655440000", "code": "K000", "vendor_uid": "51.1.10" },
     "fulfillment": { "method": "PICKUP" },
     "device": { "uid": "web-shop", "platform": "web" },
     "customer": { "name": "Ana", "last_name": "Díaz", "email": "ana@example.com" },
@@ -1960,7 +1973,7 @@ curl -X POST https://stg.app.fire.rest/api/v2/external/orders \
   }'
 ```
 
-```bash Fire POS (pos)
+```bash Takeaway paid in cash (shift token)
 curl -X POST https://app.fire.rest/api/v2/pos/orders \
   -H "Authorization: Bearer $SHIFT_TOKEN" \
   -H "Content-Type: application/json" \
@@ -1968,7 +1981,7 @@ curl -X POST https://app.fire.rest/api/v2/pos/orders \
     "order_code": "K000-POS-1-000127",
     "channel": { "code": "POS" },
     "service": { "code": "Takeaway" },
-    "store": { "uid": "51.1.10.1", "code": "K000", "vendor_uid": "51.1.10" },
+    "store": { "uid": "550e8400-e29b-41d4-a716-446655440000", "code": "K000", "vendor_uid": "51.1.10" },
     "fulfillment": { "method": "POS" },
     "device": { "uid": "11111111-1111-4111-8111-111111111111", "name": "K000-POS-1", "platform": "web" },
     "operator": { "uid": "op-01", "name": "Cashier 1", "session": { "uid": "shift-0001" } },
@@ -1990,9 +2003,9 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
   -H "Content-Type: application/json" \
   -d '{
     "order_code": "K000-000126",
-    "channel": { "uid": "c784d4ba-23c7-4929-b2f0-1a1960d9cdc2", "code": "APP" },
-    "service": { "uid": "726c4892-48b9-45da-b066-2a8e83d2cb78", "code": "Delivery" },
-    "store": { "uid": "51.1.10.1", "code": "K000", "vendor_uid": "51.1.10" },
+    "channel": { "uid": "8b7c6d5e-4f3a-4b2c-a1d0-9e8f7a6b5c4d", "code": "APP" },
+    "service": { "uid": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", "code": "Delivery" },
+    "store": { "uid": "550e8400-e29b-41d4-a716-446655440000", "code": "K000", "vendor_uid": "51.1.10" },
     "fulfillment": { "method": "DELIVERY", "details": { "main_street": "123 Main St", "city": "City" } },
     "device": { "uid": "app-web-01", "platform": "web" },
     "customer": { "uid": "customer-0001", "name": "Ana", "last_name": "Diaz", "email": "ana@example.com" },
@@ -2077,7 +2090,7 @@ curl -X POST https://app.fire.rest/api/v2/external/orders \
 }
 ```
 
-```json 201 Fire POS
+```json 201 from /api/v2/pos/orders
 {
   "success": true,
   "data": {
