@@ -172,7 +172,7 @@ canal.
 |---|---|
 | Tipo | **Texto** (`"83.30"`). En los precios y en `payment_methods[].total`, un número JSON recibe `400` `VALIDATION_ERROR` |
 | Escala | Unidades de la moneda (`"83.30"`), no centavos |
-| Decimales | Fire calcula con **4** decimales. Un monto con más no se rechaza: se redondea a 4. Las líneas y los totales se guardan con 2 decimales, o con la unidad del [redondeo de montos](#lo-que-ves-después) de tu cuenta |
+| Decimales | **Máximo 2**, o hasta 4 en precios, impuestos y descuentos si tu cuenta está habilitada. Con más, la orden se rechaza con `400` (regla **I22**, ver [Máximo 2 decimales](#máximo-2-decimales)). Las líneas y los totales se guardan con 2 decimales, o con la unidad del [redondeo de montos](#lo-que-ves-después) de tu cuenta |
 | Signo | `discounts[]`, `shipping_cost[]`, `extra_charges[]` (salvo un cargo `ROUNDING`), `customer_cash_amount` y `change_amount` no aceptan negativos (`400`). En los precios, solo un modificador que resta lleva `net_price`, `subtotal_before_taxes` y `gross_price` negativos |
 | Vacío | `null` no se acepta en un monto obligatorio. En los precios, `""` se lee como `0`; en `discounts[]`, `shipping_cost[]` y `extra_charges[]`, `""` recibe `400`. `customer_cash_amount` y `change_amount` vacíos valen `0` |
 | Cantidad | Texto de entero positivo (`"2"`). Una cantidad con decimales no se rechaza: Fire calcula los totales con la cantidad decimal y guarda la cantidad redondeada a entero, así que la cantidad guardada no cuadra con los totales. Envía siempre enteros. Una cantidad que redondea a `0` o menos recibe `400` |
@@ -180,6 +180,75 @@ canal.
 Algunos campos se enviaban como número en el formato anterior: `taxes[].base`, `taxes[].amount`,
 `extra_charges[].rate` y, en la metadata del pago, `tendered_amount`, `exchange_rate` y
 `payment_tax`. Fire acepta número o texto en ellos; envíalos como texto.
+
+### Máximo 2 decimales
+
+Envía los montos con máximo 2 decimales. Si tu cuenta está habilitada, puedes enviar hasta 4 en precios,
+impuestos, descuentos y total. Los pagos, el envío y los cargos llevan siempre máximo 2. Si un monto trae
+más de lo permitido, la orden se rechaza con `400` (regla **I22**), en todas las cuentas.
+
+| Monto | Por defecto | Cuenta habilitada para 4 |
+|---|---|---|
+| Precios, impuestos, descuentos y total | Hasta 2 | Hasta 4 |
+| Pagos, efectivo recibido, vuelto, envío y cargos | Hasta 2 | Hasta 2 |
+
+Los países que calculan los impuestos con planilla fiscal, como Brasil, reciben siempre 2. Si tu cuenta
+está habilitada y envías 2, no cambia nada.
+
+Los ejemplos de esta tabla son con el máximo de 2:
+
+| | Ejemplos |
+|---|---|
+| Entra en la regla | Precio, base, descuento, impuesto (`base` y `amount`), envío, cargos, pagos, efectivo recibido y vuelto |
+| Queda fuera | Tasas y porcentajes (`percentage`, `rate`, el `value` de un descuento `PERCENTAGE`), cantidades, precios en `Points` y lo que viaja en `metadata` |
+| Válido | `"57.86"`, `"57.8"`, `"57"`, `"2.1700"` (ceros de relleno) |
+| Se rechaza | `"18.6063"`, `"2.175"` |
+
+**Con más de 2 decimales.** Fire suma los montos exactos y redondea una sola vez, al final. El pago es el
+total ya redondeado:
+
+| Línea | Precio | Cantidad | Exacto |
+|---|---|---|---|
+| 1 | 1.4691 | 3 | 4.4073 |
+| 2 | 2.3455 | 1 | 2.3455 |
+| **Total** | | | 6.7528 → **6.75** |
+
+Cobra 6.75. Si redondeas cada línea por tu cuenta (4.41 + 2.35) cobras 6.76, y sobra un centavo.
+
+Con el máximo de 2 redondeas tú, y lo redondeado tiene que seguir sumando el total.
+
+**Un descuento que no se divide exacto.** El descuento de producto va por unidad, y multiplicado por
+la cantidad tiene que dar el descuento de la línea. Si no da, separa una unidad en otra línea, y esa
+lleva el centavo. Por ejemplo, 2 hamburguesas de 20,00 (sin impuesto, para simplificar) con 4,35 de
+descuento: `4,35 ÷ 2 = 2,175` no se puede enviar, y `2,17 × 2` da 4,34.
+
+| Línea | `quantity` | `net_price` | `discount_value` | `gross_price` |
+|---|---|---|---|---|
+| 1 | 1 | 20.00 | 2.17 | 17.83 |
+| 2 | 1 | 20.00 | 2.18 | 17.82 |
+| **Total** | 2 | 40.00 | **4.35** | **35.65** |
+
+Si se divide exacto (4,40 entre 2), va una sola línea con `quantity: "2"` y `discount_value: "2.20"`.
+
+El rechazo dice el campo y el valor que llegó:
+
+```json
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Order rejected — 1 problem. [I22] order_lines[0].price.unit_price[0].discount_value: discount_value is 2.175: this amount accepts at most 2 decimals. Round it before sending and keep the order adding up.",
+  "details": {
+    "code": "ORDER_INVARIANT_VIOLATION",
+    "orderCode": "MI-ORDEN-001",
+    "externalOrderId": "MI-ORDEN-001",
+    "violations": [
+      { "invariant": "I22", "category": "AMOUNT_PRECISION", "path": "order_lines[0].price.unit_price[0].discount_value",
+        "expected": "at most 2 decimals", "received": "2.175", "difference": null,
+        "message": "discount_value is 2.175: this amount accepts at most 2 decimals. Round it before sending and keep the order adding up." }
+    ]
+  }
+}
+```
 
 ## Límites
 
@@ -659,8 +728,9 @@ Siguen en el contrato, y no salen en `warnings`: `store_uid` de la raíz, `detai
 y la metadata libre del pago (salvo en `/api/v2/pos/orders`), la moneda de cada precio (`Points` incluido),
 `modifier_groups[].operation` y los tipos `COMBO`, `MODIFIER` y `PACKAGING`.
 
-Por forma, Fire rechaza un precio que no es texto numérico. Un monto con más de 4 decimales y una
-cantidad con decimales no se rechazan (ver [Formato de los montos](#formato-de-los-montos)).
+Por forma, Fire rechaza un precio que no es texto numérico. Un monto con más decimales de los permitidos
+se rechaza con la regla I22; una cantidad con decimales no se rechaza (ver
+[Formato de los montos](#formato-de-los-montos)).
 
 ## Descuentos
 
@@ -1010,7 +1080,7 @@ paga 99,00 y el agregador cubre 20,00.
 ### Lo que no se acepta
 
 Si la cuenta juzga estas reglas en modo estricto, estos cuerpos se rechazan con `400` (ver
-[Las siete reglas](#las-siete-reglas)):
+[Las siete reglas](#las-siete-reglas)). I22 y P2 ya vienen en estricto:
 
 | Lo que se envió | Regla | Por qué | Qué enviar |
 |---|---|---|---|
@@ -1022,7 +1092,8 @@ Si la cuenta juzga estas reglas en modo estricto, estos cuerpos se rechazan con 
 | `taxes_value` calculado sobre el precio antes del descuento | I12 | El impuesto va sobre la base rebajada | 19 % de 70 = 13,30 |
 | Un descuento al total con el impuesto adentro: `total: "23.80"`, `taxes_value: "0"` | I15 | `total` va sin impuesto, y el impuesto aparte | `total: "20.00"`, `taxes_value: "3.80"` |
 | Un descuento al total de 120 sobre 100 de productos | I14 | Un descuento al total no puede superar los productos | Hasta la base de productos |
-| Pagos que no cubren total + envío + cargos | P2 | La venta no cuadra | Pagos = 193,50 en el ejemplo de arriba |
+| Pagos que no suman exacto total + envío + cargos | P2 | La venta no cuadra | Pagos = 193,50 en el ejemplo de arriba |
+| Un monto con más decimales de los permitidos: `discount_value: "2.175"` | I22 | Máximo 2, o hasta 4 si tu cuenta está habilitada | Ver [Máximo 2 decimales](#máximo-2-decimales) |
 
 Un descuento enviado **solo como un precio más bajo**, sin detalle (`net_price: "70.00"`,
 `discount_value: "0"`), no se rechaza: para Fire es un producto que cuesta 70, y no queda registrado
@@ -1444,7 +1515,7 @@ componentes con precio.
 | I14 | `ORDER_DISCOUNT_EXCEEDS_BASE` | Σ `discounts[].total` no supera la base de productos (Σ `subtotal_before_taxes × quantity`) | ±u | `discounts[0].total` (un descuento) o `discounts` |
 | I15 | `ORDER_DISCOUNT_TAX_MISMATCH` | Por descuento al total: `total_with_taxes` = `total + taxes_value`, y `taxes_value` = el impuesto proporcional por tasa (0 en Brasil) | ±(u × cantidad de tasas con impuesto + u) | `discounts[j].total_with_taxes` o `discounts[j].taxes_value` |
 | I6 | `ORDER_NOT_BALANCED` | Σ `gross_price × quantity` − Σ `discounts[].total` − Σ `discounts[].taxes_value` = total de la orden | ±(u × n + u), nunca 0 | `order_lines`, con `lines[]` |
-| P2 | `PAYMENTS_NOT_BALANCED` | Σ pagos = total de la orden + envío + cargos extra. Solo órdenes que llegan pagadas (todos los pagos `APPROVED`). Cada pago suma su `total`; un pago `AGGREGATOR_DISCOUNT` cuenta | ±(u × n + u) | `payment_methods` |
+| P2 | `PAYMENTS_NOT_BALANCED` | Σ pagos = total de la orden + envío + cargos extra. Solo órdenes que llegan pagadas (todos los pagos `APPROVED`). Cada pago suma su `total`; un pago `AGGREGATOR_DISCOUNT` cuenta. No se juzga una orden con productos en `Points` | Ninguna: suma exacta | `payment_methods` |
 
 `…` es la ruta del nodo: `order_lines[0].price` u
 `order_lines[0].modifier_groups[1].selected_modifiers[0].price`. Las líneas en `Points` no se juzgan.
@@ -1452,6 +1523,9 @@ componentes con precio.
 Si tu cuenta la activa, también corre **I18** (`ORDER_DISCOUNT_NOT_APPLIED`): la orden declara un
 descuento al total en `discounts[]` pero las líneas ya suman el total, así que el descuento no se restó.
 No es una de las siete reglas: viene apagada y se activa por canal. `path` es `discounts`.
+
+Aparte de las siete, **I22** (`AMOUNT_PRECISION`) rechaza cualquier monto con más decimales de los permitidos. Juzga el
+cuerpo que enviaste y viene en `strict` en todas las cuentas: ver [Máximo 2 decimales](#máximo-2-decimales).
 
 ### Reglas de cupones
 
@@ -1482,6 +1556,7 @@ Mensajes de ejemplo (el `message` de cada violación; van en inglés):
 | I15 | `the order discount tax is 1.00 but in Brazil an order discount carries no tax of its own: taxes_value must be 0.00.` |
 | I6 | `the products add up to 202.30; minus the order discount 20.00 and its tax 3.80 that is 178.50, but the order total is 178.00 (difference 0.50). Check the products and discounts[].` |
 | P2 | `the payments add up to 180.00 but the order total plus shipping and extra charges is 193.50.` |
+| I22 | `discount_value is 2.175: this amount accepts at most 2 decimals. Round it before sending and keep the order adding up.` |
 | I19 | `benefit_code "HAMB20" has no coupon in metadata.benefits[] with that code. Declare the coupon in metadata.benefits[] or the order is saved without it.` |
 | I20 | `product coupon "BEBIDAGRANDE" is not on any line: put its code in additional_info.benefit_code of the product it applies to (or in that product's discount metadata.benefit_code).` |
 
@@ -1499,21 +1574,22 @@ Cada regla se juzga en uno de tres modos:
 por canal. El integrador no lo elige ni lo cambia desde la API. Antes de certificar, pregunta a la
 cuenta qué modo tiene cada regla para tu vendor y tu canal.
 
-**Por defecto.** Una cuenta que nunca configuró las reglas las tiene todas en `off`: no se revisa
-nada. Cuando la cuenta pone un modo general para su vendor (el mismo que usa la API v1), las reglas
+**Por defecto.** Una cuenta que nunca configuró las reglas rechaza solo por **I22** y **P2**; las demás
+están en `off`. Cuando la cuenta pone un modo general para su vendor (el mismo que usa la API v1), las reglas
 de la v2 lo toman así:
 
 | Regla | Modo en la v2 si la cuenta no puso una regla propia para la v2 |
 |---|---|
 | I10, I11, I12, I14, I15, I19, I20 | El modo general del vendor |
 | I6 | El modo que I6 tiene en la v1 (el general, o el de su regla por canal) |
-| P2 | El modo que P2 tiene en la v1, que nunca es `strict`: como mucho `observe`. Solo una regla propia de la v2 la pone en `strict` |
+| P2 | `strict`. No depende de la v1: solo la cambia una regla propia de la v2 |
+| I22 | `strict`. Si la cuenta la cambió para la v1, la v2 toma ese modo |
 | I18 | `off`. Se prende solo con una regla explícita, en la v1 o en la v2 |
 | I1, I2, I3, I4, I5, I7, P1 | La configuración de la v1 (el modo general o su regla por canal) |
 | I8 | La configuración de la v1, pero nunca `strict`: como mucho `observe` |
 | I9 | `off`. Se prende solo con una regla explícita de la v1 |
 
-Tu cuenta puede cambiar I6, I10, I11, I12, I14, I15, I18, I19, I20 y P2 por canal, solo para la v2, sin tocar
+Tu cuenta puede cambiar I6, I10, I11, I12, I14, I15, I18, I19, I20, I22 y P2 por canal, solo para la v2, sin tocar
 la v1. Las demás siguen siempre la configuración de la v1 (ver
 [Rechazo por reglas de validación](/es/api-reference/inject-order-partners#rechazo-por-reglas-de-validación)).
 Un valor mal cargado en la configuración nunca pasa una regla a `strict`: Fire lo trata como

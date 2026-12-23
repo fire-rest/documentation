@@ -170,7 +170,7 @@ the channel decides.
 |---|---|
 | Type | **Text** (`"83.30"`). In prices and in `payment_methods[].total`, a JSON number gets `400` `VALIDATION_ERROR` |
 | Scale | Currency units (`"83.30"`), not cents |
-| Decimals | Fire calculates with **4** decimals. An amount with more is not rejected: it is rounded to 4. Lines and totals are stored with 2 decimals, or with the unit of your account's [amount rounding](#what-you-see-afterwards) |
+| Decimals | **At most 2**, or up to 4 in prices, taxes, and discounts if your account is enabled. With more, the order is rejected with `400` (rule **I22**, see [At most 2 decimals](#at-most-2-decimals)). Lines and totals are stored with 2 decimals, or with the unit of your account's [amount rounding](#what-you-see-afterwards) |
 | Sign | `discounts[]`, `shipping_cost[]`, `extra_charges[]` (except a `ROUNDING` charge), `customer_cash_amount`, and `change_amount` don't accept negatives (`400`). In prices, only a modifier that subtracts carries a negative `net_price`, `subtotal_before_taxes`, and `gross_price` |
 | Empty | `null` is not accepted in a required amount. In prices, `""` is read as `0`; in `discounts[]`, `shipping_cost[]`, and `extra_charges[]`, `""` gets `400`. Empty `customer_cash_amount` and `change_amount` count as `0` |
 | Quantity | Text of a positive integer (`"2"`). A quantity with decimals is not rejected: Fire calculates the totals with the decimal quantity and stores the quantity rounded to an integer, so the stored quantity doesn't match the totals. Always send integers. A quantity that rounds to `0` or less gets `400` |
@@ -178,6 +178,75 @@ the channel decides.
 Some fields were sent as numbers in the previous format: `taxes[].base`, `taxes[].amount`,
 `extra_charges[].rate` and, in the payment metadata, `tendered_amount`, `exchange_rate`, and
 `payment_tax`. Fire accepts a number or text in them; send them as text.
+
+### At most 2 decimals
+
+Send amounts with at most 2 decimals. If your account is enabled, you can send up to 4 in prices, taxes,
+discounts, and the total. Payments, shipping, and charges always carry at most 2. If an amount has more
+than allowed, the order is rejected with `400` (rule **I22**), on every account.
+
+| Amount | Default | Account enabled for 4 |
+|---|---|---|
+| Prices, taxes, discounts, and total | Up to 2 | Up to 4 |
+| Payments, cash received, change, shipping, and charges | Up to 2 | Up to 2 |
+
+Countries that calculate taxes with a tax sheet, such as Brazil, always receive 2. If your account is
+enabled and you send 2, nothing changes.
+
+The examples in this table use the limit of 2:
+
+| | Examples |
+|---|---|
+| Covered by the rule | Price, base, discount, tax (`base` and `amount`), shipping, charges, payments, cash received, and change |
+| Not covered | Rates and percentages (`percentage`, `rate`, the `value` of a `PERCENTAGE` discount), quantities, prices in `Points`, and anything inside `metadata` |
+| Valid | `"57.86"`, `"57.8"`, `"57"`, `"2.1700"` (padding zeros) |
+| Rejected | `"18.6063"`, `"2.175"` |
+
+**With more than 2 decimals.** Fire adds up the exact amounts and rounds only once, at the end. The payment
+is the total already rounded:
+
+| Line | Price | Quantity | Exact |
+|---|---|---|---|
+| 1 | 1.4691 | 3 | 4.4073 |
+| 2 | 2.3455 | 1 | 2.3455 |
+| **Total** | | | 6.7528 → **6.75** |
+
+Charge 6.75. If you round each line yourself (4.41 + 2.35) you charge 6.76, one cent too much.
+
+With the limit of 2 you do the rounding, and the rounded amounts must still add up to the total.
+
+**A discount that does not divide evenly.** The product discount goes per unit, and multiplied by the
+quantity it must give the line's discount. If it doesn't, split one unit into another line, and that
+line carries the cent. For example, 2 burgers at 20.00 (no tax, to keep it simple) with a 4.35
+discount: `4.35 ÷ 2 = 2.175` can't be sent, and `2.17 × 2` gives 4.34.
+
+| Line | `quantity` | `net_price` | `discount_value` | `gross_price` |
+|---|---|---|---|---|
+| 1 | 1 | 20.00 | 2.17 | 17.83 |
+| 2 | 1 | 20.00 | 2.18 | 17.82 |
+| **Total** | 2 | 40.00 | **4.35** | **35.65** |
+
+If it divides evenly (4.40 over 2), send a single line with `quantity: "2"` and `discount_value: "2.20"`.
+
+The rejection names the field and the value received:
+
+```json
+{
+  "success": false,
+  "error": "BUSINESS_ERROR",
+  "message": "Order rejected — 1 problem. [I22] order_lines[0].price.unit_price[0].discount_value: discount_value is 2.175: this amount accepts at most 2 decimals. Round it before sending and keep the order adding up.",
+  "details": {
+    "code": "ORDER_INVARIANT_VIOLATION",
+    "orderCode": "MY-ORDER-001",
+    "externalOrderId": "MY-ORDER-001",
+    "violations": [
+      { "invariant": "I22", "category": "AMOUNT_PRECISION", "path": "order_lines[0].price.unit_price[0].discount_value",
+        "expected": "at most 2 decimals", "received": "2.175", "difference": null,
+        "message": "discount_value is 2.175: this amount accepts at most 2 decimals. Round it before sending and keep the order adding up." }
+    ]
+  }
+}
+```
 
 ## Limits
 
@@ -660,8 +729,9 @@ These stay in the contract and don't appear in `warnings`: the root `store_uid`,
 `details.reference_number` and the free payment metadata (except on `/api/v2/pos/orders`), the currency of each price (`Points`
 included), `modifier_groups[].operation`, and the `COMBO`, `MODIFIER`, and `PACKAGING` types.
 
-By shape, Fire rejects a price that is not numeric text. An amount with more than 4 decimals and a
-quantity with decimals are not rejected (see [Amount format](#amount-format)).
+By shape, Fire rejects a price that is not numeric text. An amount with more
+decimals than allowed is rejected by rule I22; a quantity with decimals is not rejected (see
+[Amount format](#amount-format)).
 
 ## Discounts
 
@@ -1012,7 +1082,7 @@ pays 99.00 and the aggregator covers 20.00.
 ### What is not accepted
 
 If the account judges these rules in strict mode, these bodies are rejected with `400` (see
-[The seven rules](#the-seven-rules)):
+[The seven rules](#the-seven-rules)). I22 and P2 are strict by default:
 
 | What was sent | Rule | Why | What to send |
 |---|---|---|---|
@@ -1024,7 +1094,8 @@ If the account judges these rules in strict mode, these bodies are rejected with
 | `taxes_value` calculated on the price before the discount | I12 | The tax goes on the discounted base | 19 % of 70 = 13.30 |
 | An order discount with the tax inside: `total: "23.80"`, `taxes_value: "0"` | I15 | `total` goes without tax, and the tax apart | `total: "20.00"`, `taxes_value: "3.80"` |
 | An order discount of 120 on 100 of products | I14 | An order discount cannot exceed the products | Up to the product base |
-| Payments that don't cover total + shipping + charges | P2 | The sale does not add up | Payments = 193.50 in the example above |
+| Payments that don't add up exactly to total + shipping + charges | P2 | The sale does not add up | Payments = 193.50 in the example above |
+| An amount with more decimals than allowed: `discount_value: "2.175"` | I22 | At most 2, or up to 4 if your account is enabled | See [At most 2 decimals](#at-most-2-decimals) |
 
 A discount sent **only as a lower price**, with no detail (`net_price: "70.00"`, `discount_value:
 "0"`), is not rejected: for Fire it is a product that costs 70, and no discount is recorded. If you
@@ -1444,7 +1515,7 @@ price.
 | I14 | `ORDER_DISCOUNT_EXCEEDS_BASE` | Σ `discounts[].total` does not exceed the product base (Σ `subtotal_before_taxes × quantity`) | ±u | `discounts[0].total` (one discount) or `discounts` |
 | I15 | `ORDER_DISCOUNT_TAX_MISMATCH` | Per order discount: `total_with_taxes` = `total + taxes_value`, and `taxes_value` = the proportional tax by rate (0 in Brazil) | ±(u × number of rates with tax + u) | `discounts[j].total_with_taxes` or `discounts[j].taxes_value` |
 | I6 | `ORDER_NOT_BALANCED` | Σ `gross_price × quantity` − Σ `discounts[].total` − Σ `discounts[].taxes_value` = order total | ±(u × n + u), never 0 | `order_lines`, with `lines[]` |
-| P2 | `PAYMENTS_NOT_BALANCED` | Σ payments = order total + shipping + extra charges. Only orders that arrive paid (every payment `APPROVED`). Each payment adds its `total`; an `AGGREGATOR_DISCOUNT` payment counts | ±(u × n + u) | `payment_methods` |
+| P2 | `PAYMENTS_NOT_BALANCED` | Σ payments = order total + shipping + extra charges. Only orders that arrive paid (every payment `APPROVED`). Each payment adds its `total`; an `AGGREGATOR_DISCOUNT` payment counts. An order with products in `Points` is not judged | None: exact sum | `payment_methods` |
 
 `…` stands for the node's path: `order_lines[0].price` or
 `order_lines[0].modifier_groups[1].selected_modifiers[0].price`. Lines in `Points` are not judged.
@@ -1452,6 +1523,9 @@ price.
 If your account turns it on, **I18** (`ORDER_DISCOUNT_NOT_APPLIED`) also runs: the order declares a
 discount on the total in `discounts[]` but the lines already add up to the total, so the discount was not subtracted.
 It is not one of the seven rules: it is off by default and turned on per channel. `path` is `discounts`.
+
+Apart from the seven, **I22** (`AMOUNT_PRECISION`) rejects any amount with more decimals than allowed. It judges
+the body you sent and is `strict` on every account: see [At most 2 decimals](#at-most-2-decimals).
 
 ### Coupon rules
 
@@ -1482,6 +1556,7 @@ Example messages (the `message` of each violation):
 | I15 | `the order discount tax is 1.00 but in Brazil an order discount carries no tax of its own: taxes_value must be 0.00.` |
 | I6 | `the products add up to 202.30; minus the order discount 20.00 and its tax 3.80 that is 178.50, but the order total is 178.00 (difference 0.50). Check the products and discounts[].` |
 | P2 | `the payments add up to 180.00 but the order total plus shipping and extra charges is 193.50.` |
+| I22 | `discount_value is 2.175: this amount accepts at most 2 decimals. Round it before sending and keep the order adding up.` |
 | I19 | `benefit_code "HAMB20" has no coupon in metadata.benefits[] with that code. Declare the coupon in metadata.benefits[] or the order is saved without it.` |
 | I20 | `product coupon "BEBIDAGRANDE" is not on any line: put its code in additional_info.benefit_code of the product it applies to (or in that product's discount metadata.benefit_code).` |
 
@@ -1499,7 +1574,8 @@ Each rule is judged in one of three modes:
 channel. The integrator doesn't choose or change it through the API. Before certifying, ask your
 account which mode each rule has for your vendor and your channel.
 
-**Default.** An account that never configured the rules has them all `off`: nothing is checked.
+**Default.** An account that never configured the rules rejects only on **I22** and **P2**; the others
+are `off`.
 When the account sets a general mode for its vendor (the same one API v1 uses), the v2 rules take it
 like this:
 
@@ -1507,13 +1583,14 @@ like this:
 |---|---|
 | I10, I11, I12, I14, I15, I19, I20 | The vendor's general mode |
 | I6 | The mode I6 has on v1 (the general one, or its per-channel rule) |
-| P2 | The mode P2 has on v1, which is never `strict`: `observe` at most. Only a v2 rule of its own makes it `strict` |
+| P2 | `strict`. It does not depend on v1: only a v2 rule of its own changes it |
+| I22 | `strict`. If the account changed it for v1, v2 takes that mode |
 | I18 | `off`. Turned on only by an explicit rule, on v1 or v2 |
 | I1, I2, I3, I4, I5, I7, P1 | The v1 configuration (the general mode or its per-channel rule) |
 | I8 | The v1 configuration, but never `strict`: `observe` at most |
 | I9 | `off`. Turned on only by an explicit v1 rule |
 
-Your account can change I6, I10, I11, I12, I14, I15, I18, I19, I20, and P2 per channel, for v2 only, without
+Your account can change I6, I10, I11, I12, I14, I15, I18, I19, I20, I22, and P2 per channel, for v2 only, without
 touching v1. The others always follow the v1 configuration (see
 [Rejection by validation rules](/en/api-reference/inject-order-partners#rejection-by-validation-rules)).
 A badly loaded value in the configuration never turns a rule `strict`: Fire treats it as
