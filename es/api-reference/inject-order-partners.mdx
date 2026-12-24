@@ -815,21 +815,35 @@ o `details`. Este endpoint **no responde `422`**: los rechazos de negocio son `4
 
 ### Rechazo por reglas de validación
 
-Cada vendor puede activar, por canal, reglas que revisan la orden antes de guardarla. La de decimales
-(`AMOUNT_PRECISION`) viene activada y rechaza por defecto. Una orden que
-pasa la validación del formato puede igual rechazarse aquí. El rechazo no agrega claves a la raíz:
-todo lo nuevo va en `details`.
+Son las reglas (invariantes) que revisan que la orden cuadre antes de guardarla. Cada vendor las configura, por
+canal, en uno de tres modos:
 
-| `details.violations[].category` | Qué pasó |
+| Modo | Qué pasa con una orden que no cumple |
 |---|---|
-| `TAX_MISSING` | Un producto o modificador con precio no trae impuestos |
-| `TAX_MALFORMED` | Impuestos incompletos (sin `name`, `rate`, `amount` o `base`), que no suman el total de impuestos, o el mismo impuesto escrito de dos formas |
-| `ORDER_NOT_BALANCED` | Los productos no suman el total de la orden |
-| `AMOUNT_PRECISION` | Un monto llegó con más decimales de los permitidos (regla I22). Viene activada en todas las cuentas: ver [Máximo 2 decimales](#máximo-2-decimales) |
-| `PRODUCT_NOT_MAPPED` | Un producto sin `additionalInfo.externalCode` |
-| `CASH_CHANGE_INVALID` | Un pago en efectivo con el vuelto incoherente |
-| `PRODUCT_TYPE_MISMATCH` | Un producto o modificador enviado con un `type` distinto al del menú sincronizado, o sin `type`. Con la regla activada, uno sin `type` se rechaza siempre, esté o no en el catálogo. `expected` es el tipo del menú, o `null` si no enviaste `type` y el tipo resultante es `PRODUCT` (menú `PRODUCT` o producto fuera del catálogo); `received`, el que enviaste, o `""` si no enviaste ninguno |
-| `ORDER_DISCOUNT_NOT_APPLIED` | La orden declara un descuento al total (`discountsValue`) pero los productos ya suman el total: el descuento no se restó en ningún lado. Un cupón que no baja el precio va con `value: 0` y sin `discountsValue`. `path` es `payments.totals[0].discountsValue` |
+| `off` | No se revisa. Es el valor inicial de todas, menos I22 |
+| `observe` | Entra con `201`. Fire anota el problema, pero la respuesta no lo trae |
+| `strict` | Se rechaza con `400` y no se guarda |
+
+La configuración puede cambiar, así que arma tus órdenes para cumplirlas todas. Pide `strict` en pruebas mientras
+integras: así ves cada problema en la respuesta.
+
+| Regla | `category` | Qué revisa | ¿Puede rechazar? |
+|---|---|---|---|
+| I1 | `TAX_MISSING` | Todo producto o modificador con precio trae `taxes[]` | Sí |
+| I2 | `TAX_MALFORMED` | Cada impuesto trae `name`, `rate`, `amount` y `base` | Sí |
+| I3 | `TAX_MALFORMED` | La suma de `taxes[].amount` es igual a `taxValue`, sin tolerancia | Sí |
+| I4 | `TAX_MALFORMED` | Una misma tasa se escribe igual en toda la orden (`"0.15"` y `"0.1500"` son dos formas) | Sí |
+| I5 | `TAX_MALFORMED` | `taxes[].base` y `subtotalWithoutTaxes` llevan la misma precisión: no redondees uno solo | Sí |
+| I6 | `ORDER_NOT_BALANCED` | Los productos y modificadores suman el total de la orden. Sin tolerancia si envías `taxes[]` | Sí |
+| I7 | `PRODUCT_NOT_MAPPED` | Cada producto trae `additionalInfo.externalCode` | Sí |
+| I8 | `MODIFIER_NOT_MAPPED` | Cada modificador con precio trae `additionalInfo.externalCode` | No, solo queda anotada en Fire |
+| I9 | `PRODUCT_TYPE_MISMATCH` | Un producto o modificador enviado con un `type` distinto al del menú sincronizado, o sin `type`. Con la regla activada, uno sin `type` se rechaza siempre, esté o no en el catálogo. `expected` es el tipo del menú, o `null` si no enviaste `type` y el tipo resultante es `PRODUCT` (menú `PRODUCT` o producto fuera del catálogo); `received`, el que enviaste, o `""` si no enviaste ninguno | Sí, si tu cuenta la activa expresamente |
+| I18 | `ORDER_DISCOUNT_NOT_APPLIED` | La orden declara un descuento al total (`discountsValue`) pero los productos ya suman el total: el descuento no se restó en ningún lado. Un cupón que no baja el precio va con `value: 0` y sin `discountsValue`. `path` es `payments.totals[0].discountsValue` | Sí, si tu cuenta la activa expresamente |
+| I22 | `AMOUNT_PRECISION` | Un monto llegó con más decimales de los permitidos (regla I22). Viene activada en todas las cuentas: ver [Máximo 2 decimales](#máximo-2-decimales) | Sí, activada por defecto |
+| P1 | `CASH_CHANGE_INVALID` | En efectivo, `customerCashAmount` cubre el pago y `changeAmount` es `customerCashAmount − totalBill`. Tolerancia: 1 centavo | Sí |
+| P2 | `PAYMENTS_NOT_BALANCED` | Los pagos suman el total más el envío y los cargos extra. Tolerancia: 1 centavo | No, solo queda anotada en Fire |
+
+El rechazo no agrega claves a la raíz: todo lo nuevo va en `details`.
 
 Cada violación trae `invariant`, `category` (estable, para automatizar), `path` (la ruta dentro del
 cuerpo que enviaste, como `order.products[0]`), `expected` y `received` (decimales en las reglas de montos; nombres de tipo en `PRODUCT_TYPE_MISMATCH`, donde `expected` puede ser `null`), y `message`.
