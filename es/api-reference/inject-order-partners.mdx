@@ -208,6 +208,22 @@ El centavo que sobra va en una de las líneas.
       en la cocina y en Brasil se imprime como **Senha** en el comprobante. Es distinto del
       `orderCode` de la raíz, que es el código de la orden. Si falta, el comprobante sale sin senha.
     </ParamField>
+    <ParamField body="benefits" type="object[]">
+      Cupones de la orden, uno por elemento. Fire los guarda y salen en los eventos como `marketing.coupons`. Ver [Cupones](#cupones).
+      <Expandable title="benefits[n]">
+        <ParamField body="code" type="string" required>Código del cupón. Es el que va en `rewardId`. Si falta, Fire usa el `id`; sin ninguno de los dos, el cupón no se guarda.</ParamField>
+        <ParamField body="id" type="string">Id del cupón en tu sistema.</ParamField>
+        <ParamField body="name" type="string">Nombre del cupón. Si falta, Fire usa el código.</ParamField>
+        <ParamField body="scope" type="string">A qué aplica: `product` u `order`, en minúsculas.</ParamField>
+        <ParamField body="type" type="string">Tipo de beneficio, por ejemplo `PERCENTAGE` o `FIXED`.</ParamField>
+        <ParamField body="itemId" type="string | null">`productId` del producto al que aplica, si es de producto.</ParamField>
+        <ParamField body="description" type="string | null">Texto descriptivo.</ParamField>
+        <ParamField body="percentage" type="number | null">Porcentaje del cupón, si aplica.</ParamField>
+        <ParamField body="value" type="number | null">Valor nominal de la regla. No es el dinero descontado.</ParamField>
+        <ParamField body="baseValue" type="number | null">Precio de lista antes del cupón. `null` si no se conoce.</ParamField>
+        <ParamField body="amount" type="number">Dinero que descontó el cupón, sin impuesto. En un cupón `order`, el cierre lo usa para separar el descuento de la orden del de los productos.</ParamField>
+      </Expandable>
+    </ParamField>
     <ParamField body="kiosk" type="object">
       Datos del kiosco que tomó la orden.
       <Expandable title="kiosk">
@@ -286,7 +302,7 @@ error.
     <ParamField body="type" type="string" default="PRODUCT">
       `PRODUCT`, `COMBO` o `PACKAGING`; en modificadores, `MODIFIER` o `PRODUCT`. Envía el tipo del menú sincronizado: si el producto está en el catálogo de Fire, la orden se guarda y se emite con el tipo del menú aunque envíes otro. Si tu vendor activó la regla de tipo de producto, un tipo distinto o ausente puede rechazar la orden con `PRODUCT_TYPE_MISMATCH`. Con esa regla activada, `type` es obligatorio en cada producto y modificador: uno sin `type` se rechaza aunque el producto no esté en el catálogo.
     </ParamField>
-    <ParamField body="rewardId" type="string | null">Código de la recompensa o promoción, si aplica.</ParamField>
+    <ParamField body="rewardId" type="string | null">Código del cupón que rebajó este producto o modificador. Tiene que ser igual al `code` de un elemento de `additionalInfo.benefits[]`. `null` si no hay cupón. Ver [Cupones](#cupones).</ParamField>
     <ParamField body="productComment" type="string">Comentario del producto.</ParamField>
     <ParamField body="additionalInfo" type="object">Códigos del producto, por ejemplo `externalCode`, `ncm` o CFOP. En Brasil, `ncm` es solo informativo: Fire calcula con el NCM del catálogo.</ParamField>
   </Expandable>
@@ -353,7 +369,7 @@ desbalanceada.
       Estado del pago. `APPROVED` lo aprueba; decide el estado de la orden: ver
       [Estado de la orden](#estado-de-la-orden).
     </ParamField>
-    <ParamField body="totalBill" type="number" required>Monto cobrado con este pago. Número, no string. La suma de los `totalBill` de la orden tiene que ser igual a `payments.totals[0].total`.</ParamField>
+    <ParamField body="totalBill" type="number" required>Monto cobrado con este pago. Número, no string. La suma de los `totalBill` de la orden tiene que ser igual a `payments.totals[0].total` más el envío y los cargos extra.</ParamField>
     <ParamField body="changeAmount" type="number | null">
       Vuelto. Acepta un número o un string numérico (`"38.03"`); negativo es `400`. Para pagos
       que no son en efectivo, `0`.
@@ -480,6 +496,86 @@ completo) y se describe en `payments.discounts[]`. La v2 acepta solo dos formas,
 comprobaciones: ver [Crear orden (v2) — Descuentos](/es/api-reference/create-order-v2#descuentos). Ver
 [Envío y descuentos](/es/api-reference/orders#envío-y-descuentos) y
 [Descuento de toda la orden](/es/api-reference/orders#descuento-de-toda-la-orden).
+
+### Cupones
+
+El dinero y el nombre del cupón van en lugares distintos. Fire no deduce uno del otro: envía los dos.
+
+| Qué | Dónde va |
+|---|---|
+| **Qué cupón es** | `additionalInfo.benefits[]`, un elemento por cupón, con su `code` |
+| **A qué producto aplicó** | `rewardId` del producto o del modificador, igual al `code`. Solo en cupones de producto |
+| **Cuánto descontó** | `discountsValue` de cada línea rebajada, y la suma de todos en `payments.totals[0].discountsValue` |
+
+<Warning>
+  La v1 **no rechaza** un cupón incompleto. Si envías el descuento sin `additionalInfo.benefits[]`, la orden entra con el precio correcto, pero sin los datos del cupón. Tampoco uses `marketing.coupons` para enviarlo: con descuento en las líneas, no se guarda.
+</Warning>
+
+**Cupón de producto.** 20 % en la hamburguesa (100 + IVA 19 %), junto a unas papas de 40 a precio completo.
+
+```json cuerpo (fragmento)
+{
+  "additionalInfo": { "benefits": [{ "id": "BNF-0003", "code": "HAMB20", "name": "20 % en hamburguesas",
+    "scope": "product", "type": "PERCENTAGE", "itemId": "P-200", "percentage": 20, "amount": 20.00 }] },
+  "order": { "products": [
+    { "productId": "P-200", "product": "Hamburguesa", "type": "PRODUCT", "quantity": 1, "rewardId": "HAMB20", "additionalInfo": { "externalCode": "P-200" },
+      "price": {
+        "unitPrice":  { "currencyCode": "COP", "subtotalWithoutTaxes": 100.00, "discountsValue": 20.00, "taxValue": 15.20, "total": 95.20, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 80.00, "amount": 15.20 }] },
+        "totalPrice": { "currencyCode": "COP", "subtotalWithoutTaxes": 100.00, "discountsValue": 20.00, "taxValue": 15.20, "total": 95.20, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 80.00, "amount": 15.20 }] }
+      } },
+    { "productId": "P-220", "product": "Papas", "type": "PRODUCT", "quantity": 1, "rewardId": null, "additionalInfo": { "externalCode": "P-220" },
+      "price": {
+        "unitPrice":  { "currencyCode": "COP", "subtotalWithoutTaxes": 40.00, "discountsValue": 0, "taxValue": 7.60, "total": 47.60, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 40.00, "amount": 7.60 }] },
+        "totalPrice": { "currencyCode": "COP", "subtotalWithoutTaxes": 40.00, "discountsValue": 0, "taxValue": 7.60, "total": 47.60, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 40.00, "amount": 7.60 }] }
+      } }
+  ] },
+  "payments": {
+    "totals": [{ "currencyCode": "COP", "subtotalWithoutTaxes": 140.00, "discountsValue": 20.00, "taxValue": 22.80, "total": 142.80 }]
+  }
+}
+```
+
+| Cuenta | Monto |
+|---|---:|
+| Hamburguesa: 100 − 20 = 80; 80 + 19 % (15.20) | 95.20 |
+| Papas: 40 + 19 % (7.60) | 47.60 |
+| **Total de la orden** | **142.80** |
+
+**Cupón de toda la orden.** 10 % en la compra. El descuento de 14 se reparte entre las líneas según su precio (10 y 4) y `rewardId` va en `null`, porque el cupón no es de un producto. `scope: "order"` es lo que lo identifica.
+
+```json cuerpo (fragmento)
+{
+  "additionalInfo": { "benefits": [{ "id": "BNF-0005", "code": "DESC10", "name": "10 % en tu compra",
+    "scope": "order", "type": "PERCENTAGE", "itemId": null, "percentage": 10, "amount": 14.00 }] },
+  "order": { "products": [
+    { "productId": "P-200", "product": "Hamburguesa", "type": "PRODUCT", "quantity": 1, "rewardId": null, "additionalInfo": { "externalCode": "P-200" },
+      "price": {
+        "unitPrice":  { "currencyCode": "COP", "subtotalWithoutTaxes": 100.00, "discountsValue": 10.00, "taxValue": 17.10, "total": 107.10, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 90.00, "amount": 17.10 }] },
+        "totalPrice": { "currencyCode": "COP", "subtotalWithoutTaxes": 100.00, "discountsValue": 10.00, "taxValue": 17.10, "total": 107.10, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 90.00, "amount": 17.10 }] }
+      } },
+    { "productId": "P-220", "product": "Papas", "type": "PRODUCT", "quantity": 1, "rewardId": null, "additionalInfo": { "externalCode": "P-220" },
+      "price": {
+        "unitPrice":  { "currencyCode": "COP", "subtotalWithoutTaxes": 40.00, "discountsValue": 4.00, "taxValue": 6.84, "total": 42.84, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 36.00, "amount": 6.84 }] },
+        "totalPrice": { "currencyCode": "COP", "subtotalWithoutTaxes": 40.00, "discountsValue": 4.00, "taxValue": 6.84, "total": 42.84, "taxes": [{ "name": "IVA", "rate": "0.1900", "base": 36.00, "amount": 6.84 }] }
+      } }
+  ] },
+  "payments": {
+    "totals": [{ "currencyCode": "COP", "subtotalWithoutTaxes": 140.00, "discountsValue": 14.00, "taxValue": 23.94, "total": 149.94 }]
+  }
+}
+```
+
+| Cuenta | Monto |
+|---|---:|
+| Hamburguesa: 100 − 10 = 90; 90 + 19 % (17.10) | 107.10 |
+| Papas: 40 − 4 = 36; 36 + 19 % (6.84) | 42.84 |
+| **Total de la orden** | **149.94** |
+
+- **Combo:** el descuento y el `rewardId` van en los modificadores que llevan el precio, no en el contenedor en `0`. Ver [Descuentos de combo](/es/api-reference/orders#descuentos-de-combo).
+- **Cupón que no descuenta dinero** (por ejemplo, una bebida más grande): va en `benefits[]` y en `rewardId`, con `discountsValue` en `0` y el producto a su precio.
+- **Descuento sin cupón:** envía `discountsValue` y deja `rewardId` en `null`.
+
+En la v2 cambian los nombres de los campos: ver [Crear orden (v2) — Cupones](/es/api-reference/create-order-v2#cupones).
 
 ### Impuestos en Brasil
 
@@ -678,6 +774,7 @@ numeración (`FISCAL_IDEMPOTENCY_CONFLICT`) que resuelve la política.
     <ResponseField name="payment_status" type="string">`SUCCEEDED`, `PENDING` o `FAILED`.</ResponseField>
     <ResponseField name="business_day_date" type="string">Día de negocio abierto de la tienda, `YYYY-MM-DD`.</ResponseField>
     <ResponseField name="created_at" type="string">Fecha de creación en Fire (ISO 8601).</ResponseField>
+    <ResponseField name="policy" type="object">`injection`: el veredicto de la [política de inyección](/es/api-reference/create-order#políticas-de-inyección), o `null` si ninguna regla aplicó.</ResponseField>
     <ResponseField name="_adapter" type="string">Siempre `"xmart"`.</ResponseField>
     <ResponseField name="fiscal" type="object | null">
       El resultado de la numeración cuando el vendor numera en la inyección; `null` en los demás
@@ -709,6 +806,7 @@ o `details`. Este endpoint **no responde `422`**: los rechazos de negocio son `4
 | `400` | `BUSINESS_ERROR` | Tienda inactiva o no publicada. `message`: `Store <code> is not active or not published. …` |
 | `400` | `BUSINESS_ERROR` | Día de negocio cerrado. `message`: `Store <code> business day is not open. …` |
 | `400` | `BUSINESS_ERROR` + `details.code: ORDER_INVARIANT_VIOLATION` | La orden no cumple una regla de validación activada para tu vendor. Ver abajo |
+| `400` | `BUSINESS_ERROR` + `details.code: ORDER_POLICY_REJECTED` | Una [política de inyección](/es/api-reference/create-order#políticas-de-inyección) de tu cuenta no acepta la venta. No la reenvíes igual |
 | `409` | `CONFLICT` / `DUPLICATE_ORDER` | La orden ya existía para ese vendor. Ver [Duplicados](#duplicados) |
 | `400` | `DOMAIN_ERROR` o `BUSINESS_ERROR` con `message` que empieza por `Failed to` | Falla interna de Fire, no de tu orden |
 | `503` | `SERVICE_UNAVAILABLE` | No se pudo verificar la API key en ese momento |
@@ -901,6 +999,7 @@ curl -X POST https://app.fire.rest/api/v1/adapters/xmart/stores/orders \
     "business_day_date": "2026-04-17",
     "created_at": "2026-04-17T15:41:56.120Z",
     "fiscal": null,
+    "policy": { "injection": null },
     "_adapter": "xmart"
   }
 }
